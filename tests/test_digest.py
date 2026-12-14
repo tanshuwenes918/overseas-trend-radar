@@ -1,4 +1,5 @@
 import argparse
+import json
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -144,16 +145,87 @@ class TranslationCleanupTests(unittest.TestCase):
         self.assertEqual(report.chinese_text_problems("「名字」被引号包住了这里还有很多中文"), "残留引号或省略号")
         self.assertEqual(report.chinese_text_problems(""), "空文本")
 
-    def test_rss_lead_is_used_instead_of_a_menu_excerpt(self):
+    def test_menu_page_is_not_used_as_the_summary(self):
         entry = item("Charli XCX reflects on 2026", "https://example.invalid/c", "head_releases", "nme", "NME")
         entry.summary = (
             "Charli XCX has reflected on her experiences in 2026, taking another dig at John Summit "
             "following their recent disagreement over the Grammys."
         )
         entry.article_excerpt = "Menu Search Subscribe News Features Reviews " + ("Menu " * 20)
+        self.assertEqual(report.summary_source_text(entry), "")
+
+    def test_extraction_prefers_the_article_that_matches_the_headline(self):
+        html = """
+        <article><p>Travis Barker and others mourned Journey drummer Deen Castronovo after his death in a long unrelated obituary about a different musician and a different band.</p></article>
+        <article><p>Lemmy Kilmister's ashes will be kept at Cherry Bar in Melbourne, the venue announced on Sunday after a public ceremony for fans.</p></article>
+        """
+        paragraphs = report.extract_article_paragraphs(html, "Lemmy Kilmister ashes to rest at Cherry Bar in Melbourne")
+        self.assertTrue(paragraphs)
+        self.assertIn("Cherry Bar", paragraphs[0])
+        self.assertNotIn("Castronovo", paragraphs[0])
+
+    def test_unrelated_headline_in_the_same_page_is_skipped(self):
+        html = """
+        <article>
+          <p>Travis Barker, Sammy Hagar and Jason Bonham paid tribute after Journey drummer Deen Castronovo died, a different Billboard story.</p>
+          <p>Slayyyter made her Saturday Night Live debut this weekend and her song Brand New Chanel entered the Billboard Hot 100 for the first time.</p>
+        </article>
+        """
+        paragraphs = report.extract_article_paragraphs(html, "Slayyyter SNL debut Brand New Chanel Hot 100")
+        self.assertTrue(paragraphs)
+        self.assertIn("Saturday Night Live", paragraphs[0])
+        self.assertNotIn("Castronovo", " ".join(paragraphs))
+
+    def test_related_headlines_are_cut_out_of_the_body(self):
+        html = """
+        <article>
+          <p>Lemmy Kilmister's ashes will be kept at Cherry Bar in Melbourne, the venue announced on Sunday. Related Travis Barker paid tribute to a different drummer after another death.</p>
+          <p>Melbourne will be the first Australian stop for Lemmy Forever, placing portions of Kilmister's ashes in the places that mattered most to him.</p>
+        </article>
+        """
+        paragraphs = report.extract_article_paragraphs(html, "Lemmy Kilmister ashes Cherry Bar Melbourne")
+        joined = " ".join(paragraphs)
+        self.assertIn("Cherry Bar", joined)
+        self.assertNotIn("Travis Barker", joined)
+
+    def test_caption_is_not_treated_as_the_article_body(self):
+        html = """
+        <article class="promo"><p>Photo by Kevin Mazur/Getty Images at the Met Gala, caption only.</p></article>
+        <article>
+          <p>Madonna shares a 35 minute megamix of her latest album.</p>
+          <p>READ MORE: a review of the same album with no new facts for this story at all.</p>
+          <p>The continuous DJ mix, produced with Stuart Price, was posted as a free download on Tuesday for playlist editors.</p>
+        </article>
+        """
+        paragraphs = report.extract_article_paragraphs(html)
+        self.assertTrue(paragraphs)
+        self.assertNotIn("Getty", " ".join(paragraphs))
+        self.assertIn("Stuart Price", paragraphs[0])
+
+    def test_body_lead_skips_the_rss_dek(self):
+        entry = item("Madonna shares a megamix", "https://example.invalid/m", "head_releases", "nme", "NME")
+        entry.summary = "Madonna shares a 35 minute megamix of her latest album."
+        entry.article_excerpt = (
+            "Madonna shares a 35 minute megamix of her latest album. "
+            "Madonna posted the mix for playlist editors on Friday, "
+            "giving streaming teams a long edit they can test on the homepage."
+        )
         lead = report.summary_source_text(entry)
-        self.assertIn("disagreement over the Grammys", lead)
-        self.assertNotIn("Menu", lead)
+        self.assertIn("playlist editors", lead)
+        self.assertNotIn("35 minute megamix", lead)
+
+    def test_near_copy_of_the_dek_is_rejected(self):
+        dek = "Landr向其他发行商的艺人开放公平交易训练分成，艺人可授权作品并分享未来收入"
+        result = {
+            "items": [{
+                "id": "item_1",
+                "cn_title": "短标题已经足够",
+                "summary_zh": dek,
+            }]
+        }
+        valid, issues = report.validated_enrichment(result, {"item_1"}, {"item_1": dek})
+        self.assertEqual(valid, {})
+        self.assertIn("导语", issues["item_1"])
 
     def test_bond_casting_stories_are_the_same_story(self):
         sections = report.empty_report_sections()
@@ -180,15 +252,44 @@ class TranslationCleanupTests(unittest.TestCase):
 
 
 class CardFormatTests(unittest.TestCase):
-    def test_news_line_has_bold_title_factual_body_and_source_link(self):
+    def test_news_line_is_one_sentence_with_source_link(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
         entry.cn_title = "艺人宣布新专辑"
-        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共 12 首歌。发行日会影响当周歌单和推荐位。"
+        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
         lines = report.section_item_lines(entry, "standard")
-        rendered = "\n".join(lines)
-        self.assertIn("**艺人宣布新专辑**", rendered)
-        self.assertIn("12 首歌", rendered)
+        self.assertEqual(len(lines), 1)
+        rendered = lines[0]
+        self.assertNotIn("**", rendered)
+        self.assertIn("十二首歌", rendered)
         self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
+        self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 60)
+
+    def test_card_uses_schema_2_sections_and_a_grey_note(self):
+        entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
+        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        sections = report.empty_report_sections()
+        sections["head_releases"] = [entry]
+        payload = report.build_card_payload(
+            datetime(2026, 12, 14, 9, 20, tzinfo=TZ),
+            sections,
+            {"today": [], "week": [], "advance": []},
+            [],
+            action_plan={"app_actions": ["为这张新专辑准备首页推荐位和推送文案。"], "social_actions": [], "localization_actions": [], "watchouts": []},
+            notice="本期为直接翻译版。",
+        )
+        card = payload["card"]
+        self.assertEqual(card["schema"], "2.0")
+        self.assertEqual(card["header"]["template"], "blue")
+        self.assertEqual(card["header"]["title"]["content"], "海外舆情日报 · 2026-12-14")
+        body = card["body"]["elements"]
+        self.assertTrue(any(element.get("tag") == "hr" for element in body))
+        self.assertEqual(body[-1]["tag"], "note")
+        self.assertIn("直接翻译版", body[-1]["elements"][0]["content"])
+        markdown = "\n".join(element.get("content", "") for element in body if element.get("tag") == "markdown")
+        self.assertIn("🎵 头部发行", markdown)
+        self.assertIn("💡 运营建议", markdown)
+        self.assertIn("[原文](https://example.invalid/news)", markdown)
+        self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 30000)
 
 
 if __name__ == "__main__":
