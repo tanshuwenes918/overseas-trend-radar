@@ -122,6 +122,57 @@ class StoryMemoryTests(unittest.TestCase):
         self.assertFalse(report.delivery_already_sent(state, "2026-12-13"))
 
 
+class TranslationCleanupTests(unittest.TestCase):
+    def test_names_and_glossary_survive_translation(self):
+        def fake(text, timeout=12):
+            self.assertIn("「John Summit」", text)
+            self.assertIn("mocks", text)
+            return "中文译文 " + text
+
+        with patch.object(report, "translate_via_google_unofficial", side_effect=fake):
+            translated = report.translate_without_deepl(
+                "Charli XCX reflects on 2026 and takes dig at John Summit"
+            )
+        self.assertIn("「John Summit」", translated)
+        self.assertIn("中文译文", translated)
+        self.assertNotIn("峰会", translated)
+        self.assertNotIn("「名", translated)
+
+    def test_rss_lead_is_used_instead_of_a_menu_excerpt(self):
+        entry = item("Charli XCX reflects on 2026", "https://example.invalid/c", "head_releases", "nme", "NME")
+        entry.summary = (
+            "Charli XCX has reflected on her experiences in 2026, taking another dig at John Summit "
+            "following their recent disagreement over the Grammys."
+        )
+        entry.article_excerpt = "Menu Search Subscribe News Features Reviews " + ("Menu " * 20)
+        lead = report.summary_source_text(entry)
+        self.assertIn("disagreement over the Grammys", lead)
+        self.assertNotIn("Menu", lead)
+
+    def test_bond_casting_stories_are_the_same_story(self):
+        sections = report.empty_report_sections()
+        sections["culture_art"] = [
+            item(
+                "Denis Villeneuve explains why he wants to direct the next James Bond film",
+                "https://example.invalid/bond-1",
+                "culture_art", "variety_film", "Variety Film", 30,
+            ),
+            item(
+                "Robert Pattinson James Bond casting praised by Christina Ricci",
+                "https://example.invalid/bond-2",
+                "culture_art", "variety_film", "Variety Film", 20,
+            ),
+        ]
+        notes = report.dedupe_sections(sections, {"covered_stories": []}, report.date(2026, 12, 14))
+        self.assertEqual(len(sections["culture_art"]), 1)
+        self.assertTrue(any("同日重复" in note for note in notes))
+
+    def test_headline_keeps_billboard_200(self):
+        headline = report.trim_headline("Don Toliver 凭借《NITROUS》第二次登上 Billboard 200 榜首")
+        self.assertIn("200", headline)
+        self.assertNotIn("20…", headline)
+
+
 class CardFormatTests(unittest.TestCase):
     def test_news_line_has_bold_title_factual_body_and_source_link(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")

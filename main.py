@@ -80,6 +80,7 @@ REPORT_SECTION_ORDER = [
 
 SECTION_LIMITS = {
     "head_releases": 6,
+    "music_news": 8,
     "music_ai_industry": 6,
     "social_trends": 6,
     "culture_art": 6,
@@ -346,6 +347,51 @@ AI_INDUSTRY_KEYWORDS = [
     "generator",
 ]
 
+# Tech and culture feeds are full of general AI stories. Keep items that touch
+# music, film, or the creator business, and leave the rest out of this section.
+CONTENT_AI_KEYWORDS = [
+    "music",
+    "song",
+    "audio",
+    "streaming",
+    "spotify",
+    "copyright",
+    "royalty",
+    "creator",
+    "label",
+    "artist",
+    "catalog",
+    "youtube",
+    "tiktok",
+    "hollywood",
+    "film",
+    "films",
+    "movie",
+    "movies",
+    "studio",
+    "soundtrack",
+    "deepfake",
+    "voice clone",
+    "music video",
+]
+
+ASIA_MUSIC_KEYWORDS = [
+    "music",
+    "song",
+    "album",
+    "single",
+    "tour",
+    "concert",
+    "festival",
+    "comeback",
+    "debut",
+    "chart",
+    "k-pop",
+    "j-pop",
+    "idol",
+    "billboard",
+]
+
 POLITICS_KEYWORDS = [
     "president",
     "prime minister",
@@ -461,6 +507,22 @@ CULTURE_KEYWORDS = [
     "score",
     "composer",
     "box office",
+]
+
+EL_PAIS_CULTURE_KEYWORDS = CULTURE_KEYWORDS + [
+    "música",
+    "musica",
+    "canción",
+    "cancion",
+    "disco",
+    "discos",
+    "cine",
+    "película",
+    "pelicula",
+    "concierto",
+    "cantante",
+    "álbum",
+    "album",
 ]
 
 
@@ -1102,6 +1164,7 @@ FEED_SOURCES = [
         max_age_days=3,
         max_items=3,
         priority=80,
+        include_keywords=tuple(CONTENT_AI_KEYWORDS),
     ),
     FeedSource(
         key="verge_ai",
@@ -1111,6 +1174,7 @@ FEED_SOURCES = [
         max_age_days=3,
         max_items=3,
         priority=80,
+        include_keywords=tuple(CONTENT_AI_KEYWORDS),
     ),
     FeedSource(
         key="daily_dot",
@@ -1396,6 +1460,26 @@ FEED_SOURCES = [
         max_items=2,
         priority=80,
         include_keywords=tuple(POLITICS_KEYWORDS),
+    ),
+    FeedSource(
+        key="el_pais_cultura",
+        name="El País Cultura",
+        url="https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/cultura/portada",
+        section="culture_art",
+        max_age_days=2,
+        max_items=3,
+        priority=82,
+        include_keywords=tuple(EL_PAIS_CULTURE_KEYWORDS),
+    ),
+    FeedSource(
+        key="soompi",
+        name="Soompi",
+        url="https://www.soompi.com/feed",
+        section="music_news",
+        max_age_days=2,
+        max_items=3,
+        priority=82,
+        include_keywords=tuple(ASIA_MUSIC_KEYWORDS),
     ),
 ]
 
@@ -1991,16 +2075,23 @@ def strip_source_trail(text: str, source_name: str) -> str:
     return cleaned if cleaned else text
 
 
+def usable_lead(text: str) -> str:
+    cleaned = scrub_boilerplate(text or "")
+    if not cleaned or is_noisy_content(cleaned):
+        return ""
+    sentence = first_sentence(cleaned, max_len=240)
+    sentence = re.sub(r"(?i)\s*read more:.*$", "", sentence).strip()
+    if len(sentence) < 40 or is_noisy_content(sentence):
+        return ""
+    return sentence
+
+
 def summary_source_text(item: NewsItem) -> str:
-    for raw in (item.article_excerpt, item.summary):
-        if not raw:
-            continue
-        cleaned = scrub_boilerplate(raw)
-        if not cleaned or is_noisy_content(cleaned):
-            continue
-        summary = first_sentence(cleaned, max_len=280)
-        if summary and not is_noisy_content(summary):
-            return strip_source_trail(summary, item.source_name)
+    # RSS descriptions are the article lede. Page extracts often start with site menus.
+    for raw in (item.summary, item.article_excerpt):
+        lead = usable_lead(raw)
+        if lead:
+            return strip_source_trail(lead, item.source_name)
     return item.title
 
 
@@ -2142,6 +2233,104 @@ def translate_via_deepl(text: str, timeout: int = 20) -> str:
     return translated
 
 
+TRANSLATION_GLOSSARY = (
+    (re.compile(r"(?i)\b(?:takes?|taking)\s+(?:a\s+|another\s+)?dig\s+at\b"), "mocks"),
+    (re.compile(r"(?i)\bgoes wild\b"), "throws a tantrum"),
+    (re.compile(r"(?i)\bsnark\b"), "mockery"),
+    (re.compile(r"(?i)\bai slop\b"), "low-quality AI content"),
+    (re.compile(r"(?i)\bslop\b"), "low-quality content"),
+)
+NAME_FUNCTION_WORDS = frozenset(
+    "the a an of and in on for to at with from by as its their his her he she it they we you "
+    "how why what when where who watch check says said say new after before into over about "
+    "there these those will can may might not but or if than then just also most some any all "
+    "one two first second live war president users biggest request researchers internet was "
+    "because still were heat filming song changed confirms confirm cast makes make debut scores "
+    "score reflects announces announce wants want feels feel play playing bring shares shared "
+    "is are has have had would could should only so very more off out up down be been this that "
+    "his her".split()
+)
+
+
+def apply_translation_glossary(text: str) -> str:
+    for pattern, replacement in TRANSLATION_GLOSSARY:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def mask_proper_names(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Keep people, works, and stylized names in their original spelling."""
+    token_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9'’$&.-]*")
+    matches = list(token_re.finditer(text))
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(matches):
+        word = matches[index].group()
+        if not _is_name_token(word):
+            index += 1
+            continue
+        end = index
+        while end + 1 < len(matches):
+            gap = text[matches[end].end():matches[end + 1].start()]
+            if gap != " " or not _is_name_token(matches[end + 1].group()):
+                break
+            end += 1
+        words = [matches[pos].group() for pos in range(index, end + 1)]
+        # "The Body" / "The Weeknd": a function word plus a name.
+        if index > 0 and text[matches[index - 1].end():matches[index].start()] == " ":
+            previous = matches[index - 1].group()
+            if previous.lower() in {"the", "a"} and words:
+                words = [previous, *words]
+                start = matches[index - 1].start()
+            else:
+                start = matches[index].start()
+        else:
+            start = matches[index].start()
+        keep = 2 <= len(words) <= 3 or (len(words) == 1 and _is_stylized_token(words[0]))
+        if keep:
+            spans.append((start, matches[end].end()))
+        index = end + 1
+    pairs: list[tuple[str, str]] = []
+    masked = text
+    for number, (start, end) in enumerate(reversed(spans)):
+        original = text[start:end].strip(".,;:")
+        pairs.append((original, original))
+        masked = masked[:start] + f"「{original}」" + masked[end:]
+    pairs.reverse()
+    return masked, pairs
+
+
+def _is_name_token(word: str) -> bool:
+    if not re.fullmatch(r"[A-Z][A-Za-z0-9'’$&.-]*", word) and not _is_stylized_token(word):
+        return False
+    if word.lower() in NAME_FUNCTION_WORDS and not _is_stylized_token(word):
+        return False
+    return True
+
+
+def _is_stylized_token(word: str) -> bool:
+    core = word.strip(".")
+    if not re.search(r"[A-Za-z]", core):
+        return False
+    if re.fullmatch(r"[A-Z]{3,}\d*", core):
+        return True
+    if "$" in word:
+        return True
+    if any(char.isdigit() for char in word) and not re.search(r"\d{4}", core) and not re.fullmatch(r"\d+-[A-Za-z]+", core):
+        return True
+    return word.count(".") >= 2
+
+
+def prepare_translation_text(text: str) -> tuple[str, list[tuple[str, str]]]:
+    return mask_proper_names(apply_translation_glossary(text))
+
+
+def restore_proper_names(text: str, pairs: list[tuple[str, str]]) -> str:
+    for key, original in pairs:
+        text = text.replace(key, original)
+    return normalize_whitespace(text)
+
+
 def translate_via_google_unofficial(text: str, timeout: int = 12) -> str:
     text = truncate_text(text, 450).replace("…", "")
     url = (
@@ -2192,10 +2381,11 @@ def translation_is_usable(translated: str, original: str) -> bool:
 
 def translate_without_deepl(text: str, timeout: int = 12) -> str:
     """Google first; MyMemory only when Google is empty or unreachable."""
+    prepared, _pairs = prepare_translation_text(text)
     errors: list[Exception] = []
     for translator in (translate_via_google_unofficial, translate_via_mymemory):
         try:
-            translated = translator(text, timeout=timeout)
+            translated = translator(prepared, timeout=timeout)
         except (
             urllib.error.URLError,
             http.client.HTTPException,
@@ -2229,7 +2419,7 @@ def translate_verified(
     # Old entries can be untranslated originals saved after an API failure.
     # Version the keys, and only cache successful Chinese translations.
     cache = state.setdefault("translation_cache", {})
-    cache_key = hashlib.sha256(f"verified-v2|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"verified-v3|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
     with TRANSLATION_CACHE_LOCK:
         cached = cache.get(cache_key)
     if isinstance(cached, str) and cached != text and has_cjk(cached):
@@ -2610,6 +2800,7 @@ def content_tokens(text: str) -> set[str]:
         for token in tokens
         if any(char.isupper() for char in token) and token.lower() not in NAME_STOPWORDS
     }
+    names.update(re.findall(r"\b(?:g20|g7|nato)\b", (text or "").lower()))
     return names
 
 
@@ -2618,9 +2809,12 @@ def same_story(left: NewsItem, right: NewsItem) -> bool:
         return True
     left_tokens = content_tokens(left.title)
     right_tokens = content_tokens(right.title)
+    shared = left_tokens & right_tokens
+    if len(shared) >= 2:
+        return True
     if len(left_tokens) < 2 or len(right_tokens) < 2:
         return False
-    return len(left_tokens & right_tokens) / min(len(left_tokens), len(right_tokens)) >= 0.6
+    return len(shared) / min(len(left_tokens), len(right_tokens)) >= 0.6
 
 
 def story_keys(item: NewsItem) -> set[str]:
@@ -3044,6 +3238,11 @@ def business_relevance_score(section: str, text: str) -> tuple[float, list[str]]
             score += 3.0
             reasons.append("头部艺人")
 
+    if section == "music_news":
+        if contains_any(lowered, ("album", "single", "tour", "chart", "k-pop", "j-pop", "comeback", "billboard", "festival", "song", "concert")):
+            score += 5.0
+            reasons.append("音乐资讯")
+
     if section == "music_ai_industry":
         if contains_any(lowered, ("royalty", "rights", "licensing", "copyright", "subscription", "distribution",
                                   "ai", "artificial intelligence", "music tech", "generative", "deepfake",
@@ -3067,7 +3266,8 @@ def business_relevance_score(section: str, text: str) -> tuple[float, list[str]]
         if contains_any(lowered, ("soundtrack", "film score", "composer", "music video", "concert film", "musical", "song")):
             score += 4.0
             reasons.append("影音音乐联动")
-        if contains_any(lowered, ("film", "movie", "cinema", "documentary", "animation", "anime")):
+        if contains_any(lowered, ("film", "movie", "cinema", "documentary", "animation", "anime",
+                                  "cine", "película", "pelicula", "discos", "música", "musica", "cantante")):
             score += 1.4
             reasons.append("影视内容")
         if contains_any(lowered, ("tv", "series", "showrunner", "streaming series")):
@@ -3177,6 +3377,13 @@ def passes_business_gate(section: str, text: str, business_score: float) -> bool
                 "exhibition",
                 "documentary",
                 "visual",
+                "cine",
+                "película",
+                "pelicula",
+                "discos",
+                "música",
+                "musica",
+                "cantante",
             ),
         )
     if section == "music_ai_industry":
@@ -3727,10 +3934,34 @@ def trim_title(title: str, max_len: int = 110) -> str:
     return title[: max_len - 1].rstrip() + "…"
 
 
+def trim_headline(title: str, max_len: int = 84) -> str:
+    """Keep a full clause. Do not stop in the middle of a name or a number."""
+    title = normalize_whitespace(title)
+    if len(title) <= max_len:
+        return title
+    cut = title[:max_len]
+    for closer, opener in (("”", "“"), ("》", "《"), ("'", "'"), ('"', '"')):
+        if cut.count(opener) > cut.count(closer):
+            index = title.find(closer, len(cut))
+            if 0 <= index < max_len + 16:
+                cut = title[: index + 1]
+    for separator in ("。", "，", "、", "；", "：", " "):
+        index = cut.rfind(separator)
+        if index >= int(max_len * 0.6):
+            cut = cut[:index]
+            break
+    cut = cut.rstrip("，、；： ")
+    return cut if len(cut) == len(title) else cut + "…"
+
+
 def display_item_title(item: NewsItem) -> str:
     # 优先中文标题，其次中文摘要（比英文标题好），最后才用英文标题
     if item.cn_title and has_cjk(item.cn_title):
-        return normalize_whitespace(item.cn_title)
+        title = normalize_whitespace(item.cn_title)
+        if title.count("「") >= 4 or "「「" in title:
+            if item.cn_summary and has_cjk(item.cn_summary):
+                return trim_headline(first_sentence(scrub_boilerplate(item.cn_summary), 80), 72)
+        return title
     if item.cn_summary and has_cjk(item.cn_summary):
         return normalize_whitespace(item.cn_summary)
     # 英文标题兜底：至少保证有内容
@@ -3742,13 +3973,15 @@ def markdown_source(item: NewsItem) -> str:
 
 
 def drop_repeated_lead(text: str) -> str:
-    words = text.split()
-    if len(words) < 12:
-        return text
-    lead = " ".join(words[:6])
-    second = text.find(lead, len(lead) + 1)
-    if second > 0:
-        return text[:second].strip()
+    for size in (16, 12, 8):
+        start = 0
+        while start + size * 2 <= len(text):
+            chunk = text[start:start + size]
+            if chunk.strip():
+                repeat = text.find(chunk, start + size)
+                if repeat != -1:
+                    return text[:repeat].strip(" ，、；")
+            start += 4
     return text
 
 
@@ -3759,8 +3992,9 @@ def concise_item_summary(item: NewsItem) -> str:
     if summary and not has_cjk(summary):
         summary = ""
     title = display_item_title(item)
-    if summary and title and summary == title:
-        summary = ""
+    if summary and title:
+        if summary == title or summary.startswith(title[: min(12, len(title))]):
+            summary = ""
     return trim_title(summary, 180)
 
 
@@ -3805,7 +4039,7 @@ def infer_social_stage(item: NewsItem) -> str:
 
 
 def section_item_lines(item: NewsItem, mode: str) -> list[str]:
-    title = trim_title(display_item_title(item), 42)
+    title = trim_headline(display_item_title(item))
     summary = concise_item_summary(item)
     source = markdown_source(item)
     lines = [f"• **{title}**"]
