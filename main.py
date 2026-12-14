@@ -994,25 +994,36 @@ def deliver_payload(payload: dict[str, Any], webhook: str | None, health: Report
         health.delivery = "not_attempted"
         health.errors.append("缺少 FEISHU_WEBHOOK_URL，未尝试发送")
         return 2
-    try:
-        response = post_json(webhook, payload)
-        validate_feishu_response(response)
-    except FeishuRejected as exc:
-        health.delivery = "rejected"
-        health.errors.append(str(exc))
-        return 3
-    except urllib.error.HTTPError as exc:
-        health.delivery = "failed"
-        health.errors.append(f"飞书 HTTP {exc.code}，请维护人检查机器人和服务状态")
-        return 3
-    except (FeishuReceiptError, ValueError, TypeError, urllib.error.URLError,
-            http.client.HTTPException, TimeoutError, OSError) as exc:
-        health.delivery = "unconfirmed"
-        health.errors.append("飞书发送结果未确认：" + error_reason(exc) + "；请先核对群内消息再决定补跑")
-        return 3
-    health.delivery = "sent"
-    print("Feishu response: business status confirmed successful")
-    return 0
+    attempts = [payload]
+    if payload.get("msg_type") == "interactive":
+        attempts.append(simplified_card_payload(payload))
+        attempts.append(plain_text_payload(payload))
+    last_rejection: FeishuRejected | None = None
+    for index, attempt in enumerate(attempts):
+        try:
+            response = post_json(webhook, attempt)
+            validate_feishu_response(response)
+        except FeishuRejected as exc:
+            last_rejection = exc
+            continue
+        except urllib.error.HTTPError as exc:
+            health.delivery = "failed"
+            health.errors.append(f"飞书 HTTP {exc.code}，请维护人检查机器人和服务状态")
+            return 3
+        except (FeishuReceiptError, ValueError, TypeError, urllib.error.URLError,
+                http.client.HTTPException, TimeoutError, OSError) as exc:
+            health.delivery = "unconfirmed"
+            health.errors.append("飞书发送结果未确认：" + error_reason(exc) + "；请先核对群内消息再决定补跑")
+            return 3
+        if index == 1:
+            health.notes.append("飞书拒绝卡片后，已改用精简卡片发送")
+        elif index == 2:
+            health.notes.append("飞书拒绝卡片后，已改用纯文本发送")
+        health.delivery = "sent"
+        return 0
+    health.delivery = "rejected"
+    health.errors.append(str(last_rejection or "飞书拒绝消息"))
+    return 3
 
 
 FEED_SOURCES = [
@@ -4445,7 +4456,7 @@ def infer_social_stage(item: NewsItem) -> str:
 
 def section_item_lines(item: NewsItem, mode: str) -> list[str]:
     line = concise_item_summary(item)
-    if not line:
+    if not line or not has_cjk(line):
         return []
     source = markdown_source(item)
     link = normalize_whitespace(item.link)
@@ -4740,8 +4751,6 @@ def section_markdown_blocks(
         lines: list[str] = []
         if section == "holiday_events":
             lines.extend(line.strip() for line in holiday_lines(holidays))
-            if not lines:
-                lines.append("• 今日无节庆信息")
         elif section == "music_ai_industry":
             rendered = render_news_items(sections.get(section, []))
             if rendered:
@@ -4761,6 +4770,40 @@ def section_markdown_blocks(
     return blocks
 
 
+def lark_div(content: str) -> dict[str, Any]:
+    return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+
+
+def classic_card_payload(title: str, blocks: list[tuple[str, str]], footer: str) -> dict[str, Any]:
+    """Custom-bot interactive card. Schema 2.0 is rejected by the webhook as 11246."""
+    elements: list[dict[str, Any]] = []
+    for heading, body in blocks:
+        body = body.strip()
+        if not heading.strip() or not body:
+            continue
+        if elements:
+            elements.append({"tag": "hr"})
+        elements.append(lark_div(f"**{heading}**\n{body}"))
+    footer = footer.strip()
+    if footer:
+        if elements:
+            elements.append({"tag": "hr"})
+        elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": footer[:800]}]})
+    if not elements:
+        elements.append(lark_div("今日无合格新闻。"))
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "template": "blue",
+                "title": {"tag": "plain_text", "content": title[:120]},
+            },
+            "elements": elements,
+        },
+    }
+
+
 def build_card_payload(
     report_dt: datetime,
     sections: dict[str, list[NewsItem]],
@@ -4770,41 +4813,106 @@ def build_card_payload(
     notice: str = "",
 ) -> dict[str, Any]:
     title = f"海外舆情日报 · {format_date_cn(report_dt.date())}"
-    elements: list[dict[str, Any]] = []
-    for heading, body in section_markdown_blocks(sections, holidays, price_alerts, action_plan):
-        if elements:
-            elements.append({"tag": "hr"})
-        elements.append(
-            {
-                "tag": "markdown",
-                "content": f"**{heading}**\n{body}",
-                "text_align": "left",
-                "text_size": "normal",
-            }
-        )
     footer = notice.strip() or "同一事件不跨栏目、不跨日重复。每条链接指向原文。"
-    if elements:
-        elements.append({"tag": "hr"})
-    elements.append(
-        {
-            "tag": "note",
-            "elements": [{"tag": "plain_text", "content": footer[:800]}],
-        }
+    payload = classic_card_payload(
+        title,
+        section_markdown_blocks(sections, holidays, price_alerts, action_plan),
+        footer,
     )
-    payload = {
+    return trim_card_payload(payload)
+
+
+def simplified_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Header plus lark_md divs and hr only, used after a card is rejected."""
+    card = payload.get("card") if isinstance(payload, dict) else None
+    if not isinstance(card, dict):
+        return plain_text_payload(payload)
+    title = ((card.get("header") or {}).get("title") or {}).get("content") or "海外舆情日报"
+    elements: list[dict[str, Any]] = []
+    for element in card.get("elements") or []:
+        tag = element.get("tag")
+        if tag == "hr":
+            if elements and elements[-1].get("tag") != "hr":
+                elements.append({"tag": "hr"})
+        elif tag == "div":
+            content = str(((element.get("text") or {}).get("content") or "")).strip()
+            if content:
+                if elements and elements[-1].get("tag") != "hr" and elements[-1].get("tag") == "div":
+                    elements.append({"tag": "hr"})
+                elements.append(lark_div(content))
+        elif tag == "note":
+            content = " ".join(
+                str(part.get("content") or "").strip()
+                for part in element.get("elements") or []
+                if isinstance(part, dict)
+            ).strip()
+            if content:
+                if elements and elements[-1].get("tag") != "hr":
+                    elements.append({"tag": "hr"})
+                elements.append(lark_div(content))
+    if elements and elements[-1].get("tag") == "hr":
+        elements.pop()
+    if not elements:
+        elements.append(lark_div(title))
+    return {
         "msg_type": "interactive",
         "card": {
-            "schema": "2.0",
-            "config": {"update_multi": True, "width_mode": "fill"},
-            "header": {
-                "title": {"tag": "plain_text", "content": title},
-                "subtitle": {"tag": "plain_text", "content": "音乐与内容运营 · 截止 09:20（北京时间）"},
-                "template": "blue",
-            },
-            "body": {"direction": "vertical", "elements": elements},
+            "config": {"wide_screen_mode": True},
+            "header": {"template": "blue", "title": {"tag": "plain_text", "content": title[:120]}},
+            "elements": elements,
         },
     }
-    return trim_card_payload(payload)
+
+
+def plain_text_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(payload, dict) and payload.get("msg_type") == "interactive":
+        text = render_plain_card(payload)
+    else:
+        text = "海外舆情日报发送失败，请查看 Actions 日志。"
+    return {"msg_type": "text", "content": {"text": text[:8000]}}
+
+
+def card_structure_errors(payload: dict[str, Any]) -> list[str]:
+    """Classic custom-bot card rules. A failure here is what produced code 11246."""
+    errors: list[str] = []
+    if payload.get("msg_type") != "interactive":
+        return ["msg_type 不是 interactive"]
+    card = payload.get("card")
+    if not isinstance(card, dict):
+        return ["缺少 card"]
+    if card.get("schema"):
+        errors.append("自定义机器人不接受 schema 2.0")
+    if "body" in card:
+        errors.append("元素应放在 card.elements")
+    header = card.get("header") if isinstance(card.get("header"), dict) else {}
+    title = str(((header.get("title") or {}) if isinstance(header.get("title"), dict) else {}).get("content") or "").strip()
+    if not title:
+        errors.append("标题为空")
+    if header.get("template") not in {"blue", "wathet", "turquoise", "green", "yellow", "orange", "red", "carmine", "violet", "purple", "indigo", "grey"}:
+        errors.append("header template 无效")
+    elements = card.get("elements")
+    if not isinstance(elements, list) or not elements:
+        errors.append("elements 为空")
+    else:
+        for element in elements:
+            if not isinstance(element, dict):
+                errors.append("组件不是对象")
+                continue
+            tag = element.get("tag")
+            if tag not in {"div", "hr", "note"}:
+                errors.append(f"不支持的组件 {tag}")
+                continue
+            if tag == "div":
+                text = element.get("text") if isinstance(element.get("text"), dict) else {}
+                if text.get("tag") != "lark_md" or not str(text.get("content") or "").strip():
+                    errors.append("div 缺少 lark_md 内容")
+            elif tag == "note":
+                parts = element.get("elements") if isinstance(element.get("elements"), list) else []
+                if not parts or not str((parts[0] or {}).get("content") or "").strip():
+                    errors.append("note 内容为空")
+    if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 30000:
+        errors.append("卡片超过 30KB")
+    return errors
 
 
 def trim_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -4812,29 +4920,31 @@ def trim_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
     def size() -> int:
         return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    elements = payload["card"]["body"]["elements"]
+    elements = payload["card"]["elements"]
     while size() > FEISHU_CARD_BYTE_LIMIT:
-        markdowns = [el for el in elements if el.get("tag") == "markdown"]
-        if not markdowns:
+        divs = [el for el in elements if el.get("tag") == "div"]
+        if not divs:
             break
-        content = markdowns[-1]["content"]
+        content = divs[-1]["text"]["content"]
         lines = content.split("\n")
         if len(lines) <= 2:
-            elements.remove(markdowns[-1])
+            elements.remove(divs[-1])
             continue
-        markdowns[-1]["content"] = "\n".join(lines[:-1])
+        divs[-1]["text"]["content"] = "\n".join(lines[:-1])
     return payload
 
 
 def render_plain_card(payload: dict[str, Any]) -> str:
+    if payload.get("msg_type") == "text":
+        return str((payload.get("content") or {}).get("text") or "")
     card = payload["card"]
     lines = [card["header"]["title"]["content"], ""]
-    for element in card["body"]["elements"]:
+    for element in card["elements"]:
         tag = element.get("tag")
         if tag == "hr":
             lines.extend(["", "---", ""])
-        elif tag == "markdown":
-            lines.append(element.get("content", ""))
+        elif tag == "div":
+            lines.append(str((element.get("text") or {}).get("content") or ""))
         elif tag == "note":
             note = " ".join(
                 part.get("content", "")

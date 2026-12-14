@@ -264,11 +264,17 @@ class CardFormatTests(unittest.TestCase):
         self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
         self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 60)
 
-    def test_card_uses_schema_2_sections_and_a_grey_note(self):
+    def test_empty_summary_is_omitted(self):
+        entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
+        entry.cn_summary = ""
+        self.assertEqual(report.section_item_lines(entry, "standard"), [])
+
+    def test_classic_card_is_valid_for_the_custom_bot(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
         entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        blank = item("No summary", "https://example.invalid/blank", "head_releases", "billboard", "Billboard")
         sections = report.empty_report_sections()
-        sections["head_releases"] = [entry]
+        sections["head_releases"] = [blank, entry]
         payload = report.build_card_payload(
             datetime(2026, 12, 14, 9, 20, tzinfo=TZ),
             sections,
@@ -277,19 +283,28 @@ class CardFormatTests(unittest.TestCase):
             action_plan={"app_actions": ["为这张新专辑准备首页推荐位和推送文案。"], "social_actions": [], "localization_actions": [], "watchouts": []},
             notice="本期为直接翻译版。",
         )
+        self.assertEqual(report.card_structure_errors(payload), [])
         card = payload["card"]
-        self.assertEqual(card["schema"], "2.0")
+        self.assertNotIn("schema", card)
+        self.assertNotIn("body", card)
         self.assertEqual(card["header"]["template"], "blue")
         self.assertEqual(card["header"]["title"]["content"], "海外舆情日报 · 2026-12-14")
-        body = card["body"]["elements"]
-        self.assertTrue(any(element.get("tag") == "hr" for element in body))
-        self.assertEqual(body[-1]["tag"], "note")
-        self.assertIn("直接翻译版", body[-1]["elements"][0]["content"])
-        markdown = "\n".join(element.get("content", "") for element in body if element.get("tag") == "markdown")
+        elements = card["elements"]
+        self.assertTrue(any(element.get("tag") == "hr" for element in elements))
+        self.assertEqual(elements[-1]["tag"], "note")
+        self.assertIn("直接翻译版", elements[-1]["elements"][0]["content"])
+        markdown = "\n".join(
+            (element.get("text") or {}).get("content", "")
+            for element in elements if element.get("tag") == "div"
+        )
         self.assertIn("🎵 头部发行", markdown)
         self.assertIn("💡 运营建议", markdown)
         self.assertIn("[原文](https://example.invalid/news)", markdown)
+        self.assertNotIn("example.invalid/blank", markdown)
         self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 30000)
+        simplified = report.simplified_card_payload(payload)
+        self.assertEqual(report.card_structure_errors(simplified), [])
+        self.assertTrue(all(element["tag"] != "note" for element in simplified["card"]["elements"]))
 
 
 if __name__ == "__main__":
