@@ -2317,6 +2317,8 @@ TRANSLATION_GLOSSARY = (
     (re.compile(r"Cañada Real Galiana"), "XQCANADAREALQ"),
     (re.compile(r"(?i)\bbop\b"), "pop song"),
     (re.compile(r"(?i)\baughts\b"), "2000s"),
+    (re.compile(r"(?i)\banthem\b"), "hit song"),
+    (re.compile(r"(?i)\broutine\b"), "dance number"),
 )
 NAME_FUNCTION_WORDS = frozenset(
     "the a an of and in on for to at with from by as its their his her he she it they we you "
@@ -2542,7 +2544,7 @@ def translate_verified(
     # Old entries can be untranslated originals saved after an API failure.
     # Version the keys, and only cache successful Chinese translations.
     cache = state.setdefault("translation_cache", {})
-    cache_key = hashlib.sha256(f"verified-v8|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"verified-v9|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
     with TRANSLATION_CACHE_LOCK:
         cached = cache.get(cache_key)
     if isinstance(cached, str) and cached != text and has_cjk(cached):
