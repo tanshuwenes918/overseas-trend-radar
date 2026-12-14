@@ -417,11 +417,12 @@ class PipelineTests(unittest.TestCase):
         code, status = self.run_report('--send', '--skip-if-already-sent')
         self.assertEqual(code, 3)
         self.assertEqual(status['delivery'], 'rejected')
+        self.assertEqual(len(self.sent), 3)
         self.assertNotIn('last_sent_date', self.saved_state().get('delivery', {}))
         self.receipt = {'code': 0}
         code, status = self.run_report('--send', '--skip-if-already-sent')
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 4)
         self.assertEqual(status['delivery'], 'sent')
 
     def test_missing_receipt_is_unconfirmed_and_not_recorded(self):
