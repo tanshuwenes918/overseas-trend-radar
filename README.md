@@ -88,9 +88,9 @@
 
 | 类别 | 代表信源 |
 | --- | --- |
-| 头部发行 | Sony Music、Warner Music Group、Billboard、Pitchfork、NME、The Guardian Music、Remezcla、Billboard Latin、DJ Mag、Le Monde Musiques、Soompi |
-| AI／产业 | Music Business Worldwide；TechCrunch AI 与 The Verge AI 只保留和音乐、影视或创作者产业有关的条目 |
-| 社媒热点 | Daily Dot、Mashable、BuzzFeed、Know Your Meme、TMZ、Variety Digital |
+| 头部发行 | Sony Music、Warner Music Group、Billboard、Pitchfork、NME、The Guardian Music、Remezcla、Billboard Latin、DJ Mag、Le Monde Musiques、Soompi、Rolling Stone en Español |
+| AI／产业 | Music Business Worldwide、Music Ally、Complete Music Update、Spotify Newsroom；TechCrunch AI 与 The Verge AI 只保留和音乐、影视或创作者产业有关的条目 |
+| 社媒热点 | Daily Dot、Mashable、BuzzFeed、Know Your Meme、TMZ、Variety Digital、Social Media Today |
 | 文化艺术 | Variety、Deadline、The Hollywood Reporter、The Guardian、Hyperallergic、El País Cultura |
 | 国际政坛 | BBC、The Guardian、Al Jazeera、DW、France 24、BBC Latin America、The Hill、NPR |
 | 节庆 | Nager.Date 公共假期 API |

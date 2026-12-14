@@ -177,7 +177,7 @@ class EnrichmentRepairTests(unittest.TestCase):
                 self.run_enrichment()
         finally:
             error.close()
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.calls), 4)
         self.assertFalse(self.health.llm_failures)
         self.assertIn('item_enrichment', self.health.llm_warnings)
         kept = all_items(self.sections)
@@ -210,7 +210,7 @@ class EnrichmentRepairTests(unittest.TestCase):
                 self.run_enrichment()
         finally:
             error.close()
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 3)
         self.assertIn('item_enrichment', self.health.llm_failures)
         self.assertEqual([asdict(item) for item in all_items(self.sections)], originals)
         self.assertFalse(self.state.get('llm_cache'))
@@ -290,7 +290,7 @@ class LlmCacheValidationTests(unittest.TestCase):
         self.health = report.ReportHealth('2026-10-28')
         with patch.object(report, 'post_json', side_effect=TimeoutError) as post:
             self.assertIsNone(self.call())
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 3)
         self.assertNotIn(key, self.state['llm_cache'])
         self.assertIn('cache_validation', self.health.llm_failures)
 

@@ -257,23 +257,39 @@ class LlmApiTests(unittest.TestCase):
                 self.assert_failed_without_cache()
 
     def test_auth_rate_limit_service_errors_or_timeout_do_not_switch_protocol(self):
-        for status in (400, 401, 403, 429, 500, 503):
+        for status in (400, 401, 403, 429):
             with self.subTest(status=status):
                 self.state = {}
                 self.health = report.ReportHealth('2026-10-28')
                 error = http_error('https://gateway.invalid', status)
                 try:
-                    with patch.object(report, 'post_json', side_effect=error) as post:
+                    with patch.object(report, 'post_json', side_effect=error) as post, \
+                         patch.object(report.time, 'sleep'):
                         self.assertIsNone(self.call())
                 finally:
                     error.close()
                 self.assertEqual(post.call_count, 1)
                 self.assert_failed_without_cache()
+        for status in (500, 503):
+            with self.subTest(status=status):
+                self.state = {}
+                self.health = report.ReportHealth('2026-10-28')
+                error = http_error('https://gateway.invalid', status)
+                try:
+                    with patch.object(report, 'post_json', side_effect=error) as post, \
+                         patch.object(report.time, 'sleep'):
+                        self.assertIsNone(self.call())
+                finally:
+                    error.close()
+                self.assertEqual(post.call_count, 3)
+                self.assertEqual(len({call.args[0] for call in post.call_args_list}), 1)
+                self.assert_failed_without_cache()
         self.state = {}
         self.health = report.ReportHealth('2026-10-28')
-        with patch.object(report, 'post_json', side_effect=TimeoutError) as post:
+        with patch.object(report, 'post_json', side_effect=TimeoutError) as post, \
+             patch.object(report.time, 'sleep'):
             self.assertIsNone(self.call())
-        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_count, 3)
         self.assert_failed_without_cache()
 
     def test_pinned_protocol_does_not_switch_on_404(self):
@@ -320,7 +336,7 @@ class LlmApiTests(unittest.TestCase):
         self.state = {'llm_cache': {key: {'summary': '旧服务缓存'}}}
         with patch.object(report, 'post_json', side_effect=TimeoutError) as post:
             self.assertIsNone(self.call())
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 3)
         self.assertIn('item_enrichment', self.health.llm_failures)
         self.assertEqual(len(self.state['llm_cache']), 1)
 

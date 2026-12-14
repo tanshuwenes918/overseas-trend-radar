@@ -123,20 +123,26 @@ class StoryMemoryTests(unittest.TestCase):
 
 
 class TranslationCleanupTests(unittest.TestCase):
-    def test_names_and_glossary_survive_translation(self):
-        def fake(text, timeout=12):
-            self.assertIn("「John Summit」", text)
-            self.assertIn("mocks", text)
-            return "中文译文 " + text
+    def test_polish_removes_stray_quotes_and_ellipsis(self):
+        raw = "「乔·卡纳汉」承认他写了“G20”的剧本…"
+        cleaned = report.polish_chinese_text(raw, headline=True)
+        self.assertNotIn("「", cleaned)
+        self.assertNotIn("」", cleaned)
+        self.assertNotIn("“", cleaned)
+        self.assertNotIn("”", cleaned)
+        self.assertNotIn("…", cleaned)
+        self.assertIn("乔·卡纳汉", cleaned)
+        self.assertIn("G20", cleaned)
 
-        with patch.object(report, "translate_via_google_unofficial", side_effect=fake):
-            translated = report.translate_without_deepl(
-                "Charli XCX reflects on 2026 and takes dig at John Summit"
-            )
-        self.assertIn("「John Summit」", translated)
-        self.assertIn("中文译文", translated)
-        self.assertNotIn("峰会", translated)
-        self.assertNotIn("「名", translated)
+    def test_polish_keeps_work_title_brackets(self):
+        cleaned = report.polish_chinese_text("麦当娜发布了专辑《Confessions II》。", headline=False)
+        self.assertIn("《Confessions II》", cleaned)
+        self.assertTrue(cleaned.endswith("。"))
+
+    def test_garbled_or_untranslated_text_is_rejected(self):
+        self.assertEqual(report.chinese_text_problems("John Summit mocks Charli"), "中文过少")
+        self.assertEqual(report.chinese_text_problems("「名字」被引号包住了这里还有很多中文"), "残留引号或省略号")
+        self.assertEqual(report.chinese_text_problems(""), "空文本")
 
     def test_rss_lead_is_used_instead_of_a_menu_excerpt(self):
         entry = item("Charli XCX reflects on 2026", "https://example.invalid/c", "head_releases", "nme", "NME")

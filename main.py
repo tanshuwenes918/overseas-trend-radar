@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -101,7 +102,7 @@ SECTION_MIN_COUNTS = {
 SECTION_MIN_BUSINESS_SCORES = {
     "head_releases": 3.0,
     "music_ai_industry": 1.0,  # 从 3.0 降低，放宽 AI 产业动向入选门槛
-    "social_trends": 2.0,  # 从 3.2 降低，允许更多社媒事件
+    "social_trends": 1.0,
     "culture_art": 1.0,
     "politics": 0.0,  # 政治新闻直接放行，不要求业务相关
 }
@@ -831,6 +832,7 @@ class FeedSource:
     priority: int
     include_keywords: tuple[str, ...] = ()
     exclude_keywords: tuple[str, ...] = ()
+    freshness_hours: int = 48
 
 
 @dataclass
@@ -1481,6 +1483,60 @@ FEED_SOURCES = [
         priority=82,
         include_keywords=tuple(ASIA_MUSIC_KEYWORDS),
     ),
+    FeedSource(
+        key="music_ally",
+        name="Music Ally",
+        url="https://musically.com/feed/",
+        section="music_ai_industry",
+        max_age_days=3,
+        max_items=3,
+        priority=86,
+        include_keywords=("music", "tiktok", "spotify", "label", "streaming", "copyright", "royalty", "ai", "artist", "song", "album"),
+        freshness_hours=72,
+    ),
+    FeedSource(
+        key="cmu",
+        name="Complete Music Update",
+        url="https://completemusicupdate.com/feed/",
+        section="music_ai_industry",
+        max_age_days=3,
+        max_items=3,
+        priority=86,
+        include_keywords=("music", "label", "streaming", "copyright", "royalty", "spotify", "tiktok", "artist", "song", "album", "publisher"),
+        freshness_hours=72,
+    ),
+    FeedSource(
+        key="spotify_newsroom",
+        name="Spotify Newsroom",
+        url="https://newsroom.spotify.com/feed/",
+        section="music_ai_industry",
+        max_age_days=3,
+        max_items=2,
+        priority=84,
+        freshness_hours=72,
+    ),
+    FeedSource(
+        key="rs_en_espanol",
+        name="Rolling Stone en Español",
+        url="https://es.rollingstone.com/feed/",
+        section="music_news",
+        max_age_days=3,
+        max_items=3,
+        priority=80,
+        include_keywords=("music", "música", "musica", "album", "álbum", "canción", "cancion", "tour", "concierto", "festival"),
+        freshness_hours=72,
+    ),
+    FeedSource(
+        key="social_media_today",
+        name="Social Media Today",
+        url="https://www.socialmediatoday.com/feeds/news/",
+        section="social_trends",
+        max_age_days=3,
+        max_items=3,
+        priority=74,
+        include_keywords=("tiktok", "instagram", "youtube", "creator", "algorithm", "meta", "facebook", "twitter", "influencer", "content"),
+        freshness_hours=72,
+    ),
 ]
 
 
@@ -1673,12 +1729,14 @@ def normalize_title_key(text: str) -> str:
     return normalize_whitespace(normalized)
 
 
-def is_item_in_report_window(item_dt: datetime | None, report_dt: datetime) -> bool:
-    """Prefer the 48 hours up to the 09:20 Beijing cutoff."""
+def is_item_in_report_window(
+    item_dt: datetime | None, report_dt: datetime, *, hours: int = 48,
+) -> bool:
+    """Keep items published within `hours` before the 09:20 Beijing cutoff."""
     if item_dt is None:
         return False
     local_dt = item_dt.astimezone(report_dt.tzinfo)
-    return report_dt - timedelta(hours=48) <= local_dt <= report_dt
+    return report_dt - timedelta(hours=hours) <= local_dt <= report_dt
 
 
 def current_datetime(tz: timezone | ZoneInfo) -> datetime:
@@ -2075,15 +2133,29 @@ def strip_source_trail(text: str, source_name: str) -> str:
     return cleaned if cleaned else text
 
 
+TEASER_TAIL_RE = re.compile(
+    r"(?i)\s*[-–—:]?\s*(?:check it out below|check it out|read more|here'?s why|see below|"
+    r"watch below|click here|请在下面查看|点击查看|阅读更多)\.?\s*$"
+)
+
+
 def usable_lead(text: str) -> str:
     cleaned = scrub_boilerplate(text or "")
     if not cleaned or is_noisy_content(cleaned):
         return ""
-    sentence = first_sentence(cleaned, max_len=240)
-    sentence = re.sub(r"(?i)\s*read more:.*$", "", sentence).strip()
-    if len(sentence) < 40 or is_noisy_content(sentence):
+    sentences = [part.strip() for part in re.split(r"(?<=[\.\!\?。！？])\s+", cleaned) if part.strip()]
+    kept: list[str] = []
+    for sentence in sentences:
+        sentence = TEASER_TAIL_RE.sub("", sentence).strip()
+        if len(sentence) < 40 or is_noisy_content(sentence):
+            continue
+        kept.append(sentence)
+        if len(kept) >= 2:
+            break
+    lead = " ".join(kept)
+    if len(lead) < 40:
         return ""
-    return sentence
+    return lead[:320]
 
 
 def summary_source_text(item: NewsItem) -> str:
@@ -2218,7 +2290,6 @@ def translate_via_deepl(text: str, timeout: int = 20) -> str:
         form_fields=[
             ("text", text),
             ("target_lang", "ZH"),
-            ("source_lang", "EN"),
             ("preserve_formatting", "1"),
         ],
         headers={"Authorization": f"DeepL-Auth-Key {DEEPL_API_KEY}"},
@@ -2239,6 +2310,13 @@ TRANSLATION_GLOSSARY = (
     (re.compile(r"(?i)\bsnark\b"), "mockery"),
     (re.compile(r"(?i)\bai slop\b"), "low-quality AI content"),
     (re.compile(r"(?i)\bslop\b"), "low-quality content"),
+    (re.compile(r"(?i)\bappointment drops\b"), "scheduled releases"),
+    (re.compile(r"(?i)\bHeated Rivalry\b"), "XQHEATEDRIVALRYQ"),
+    (re.compile(r"(?i)\bBleach\b"), "XQBLEACHQ"),
+    (re.compile(r"(?i)\bThe Body\b"), "XQTHEBODYQ"),
+    (re.compile(r"Cañada Real Galiana"), "XQCANADAREALQ"),
+    (re.compile(r"(?i)\bbop\b"), "pop song"),
+    (re.compile(r"(?i)\baughts\b"), "2000s"),
 )
 NAME_FUNCTION_WORDS = frozenset(
     "the a an of and in on for to at with from by as its their his her he she it they we you "
@@ -2321,8 +2399,9 @@ def _is_stylized_token(word: str) -> bool:
     return word.count(".") >= 2
 
 
-def prepare_translation_text(text: str) -> tuple[str, list[tuple[str, str]]]:
-    return mask_proper_names(apply_translation_glossary(text))
+def prepare_translation_text(text: str) -> str:
+    """Light wording fixes only. Do not wrap names in quotes."""
+    return apply_translation_glossary(text)
 
 
 def restore_proper_names(text: str, pairs: list[tuple[str, str]]) -> str:
@@ -2364,28 +2443,72 @@ def translate_via_mymemory(text: str, timeout: int = 12) -> str:
     return translated
 
 
-def translation_is_usable(translated: str, original: str) -> bool:
-    if not translated or translated == original or not has_cjk(translated):
-        return False
-    lowered = translated.lower()
-    if any(marker in lowered or marker in translated for marker in (
-        "mymemory warning",
-        "query length limit",
-        "too many requests",
-        "请求太多",
-        "请求长度",
-    )):
-        return False
-    return True
+FLOWERY_PHRASES = ("值得关注", "引发热议", "可借势", "引发广泛", "不容错过", "刷屏")
+QUOTE_CHARS = "「」“”‘’『』\"'"
 
 
-def translate_without_deepl(text: str, timeout: int = 12) -> str:
-    """Google first; MyMemory only when Google is empty or unreachable."""
-    prepared, _pairs = prepare_translation_text(text)
+def polish_chinese_text(text: str, *, headline: bool = False) -> str:
+    """Strip decorative quotes and ellipses. Keep 《》 around works."""
+    cleaned = text or ""
+    cleaned = cleaned.replace("「", "").replace("」", "")
+    cleaned = cleaned.replace("“", "").replace("”", "")
+    cleaned = cleaned.replace("‘", "").replace("’", "")
+    cleaned = cleaned.replace("『", "").replace("』", "")
+    cleaned = cleaned.replace("…", "").replace("...", "")
+    cleaned = re.sub(r"(?i)(阅读更多|read more)[:：].*$", "", cleaned)
+    cleaned = cleaned.replace("XQHEATEDRIVALRYQ", "Heated Rivalry")
+    cleaned = cleaned.replace("XQBLEACHQ", "Bleach")
+    cleaned = cleaned.replace("XQTHEBODYQ", "The Body")
+    cleaned = cleaned.replace("XQCANADAREALQ", "Cañada Real Galiana")
+    cleaned = re.sub(r"XQ[A-Z0-9]{4,}Q", "", cleaned)
+    cleaned = re.sub(r"\s*([，。！？；：、])\s*", r"\1", cleaned)
+    cleaned = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", cleaned)
+    cleaned = re.sub(r"(?<=[\u4e00-\u9fff])(?=[A-Z])", " ", cleaned)
+    cleaned = re.sub(r"(?<=[A-Za-z])(?=[\u4e00-\u9fff])", " ", cleaned)
+    cleaned = re.sub(r"[，、]{2,}", "，", cleaned)
+    cleaned = cleaned.strip(" \t，、；：")
+    if headline:
+        cleaned = cleaned.rstrip("。！？")
+    elif cleaned and has_cjk(cleaned) and cleaned[-1] not in "。！？》":
+        cleaned += "。"
+    return normalize_whitespace(cleaned)
+
+
+def chinese_text_problems(text: str, *, min_cjk: int = 8) -> str:
+    if not text or not text.strip():
+        return "空文本"
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    latin = re.findall(r"[A-Za-z]{4,}", text)
+    if cjk < min_cjk:
+        return "中文过少"
+    if len("".join(latin)) > cjk:
+        return "大段英文未译"
+    if any(mark in text for mark in ("「", "」", "…")):
+        return "残留引号或省略号"
+    if text.count("“") + text.count("”") > 2:
+        return "引号过多"
+    if any(phrase in text for phrase in FLOWERY_PHRASES):
+        return "空话"
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("mymemory warning", "query length", "too many requests", "请求太多")):
+        return "翻译接口错误"
+    return ""
+
+
+def translation_is_usable(translated: str, original: str, *, min_cjk: int = 8) -> bool:
+    if not translated or translated == original:
+        return False
+    return chinese_text_problems(translated, min_cjk=min_cjk) == ""
+
+
+def translate_without_deepl(text: str, timeout: int = 12, *, headline: bool = False) -> str:
+    """Google first; MyMemory only when Google is empty, unusable, or unreachable."""
+    prepared = prepare_translation_text(text)
+    min_cjk = 6 if headline else 15
     errors: list[Exception] = []
     for translator in (translate_via_google_unofficial, translate_via_mymemory):
         try:
-            translated = translator(prepared, timeout=timeout)
+            translated = polish_chinese_text(translator(prepared, timeout=timeout), headline=headline)
         except (
             urllib.error.URLError,
             http.client.HTTPException,
@@ -2400,7 +2523,7 @@ def translate_without_deepl(text: str, timeout: int = 12) -> str:
         ) as exc:
             errors.append(exc)
             continue
-        if translation_is_usable(translated, text):
+        if translation_is_usable(translated, text, min_cjk=min_cjk):
             return translated
         errors.append(ValueError("Translation did not return Chinese"))
     if errors:
@@ -2419,7 +2542,7 @@ def translate_verified(
     # Old entries can be untranslated originals saved after an API failure.
     # Version the keys, and only cache successful Chinese translations.
     cache = state.setdefault("translation_cache", {})
-    cache_key = hashlib.sha256(f"verified-v3|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(f"verified-v8|{cache_namespace}|{text}".encode("utf-8")).hexdigest()
     with TRANSLATION_CACHE_LOCK:
         cached = cache.get(cache_key)
     if isinstance(cached, str) and cached != text and has_cjk(cached):
@@ -2427,11 +2550,15 @@ def translate_verified(
     if not REMOTE_TRANSLATION_ENABLED:
         return TranslationResult(text, False, "远程翻译未启用")
     try:
+        headline = cache_namespace == "title" or cache_namespace.endswith(":title")
         if DEEPL_API_KEY:
-            translated = translate_via_deepl(text, timeout=20)
+            translated = polish_chinese_text(
+                translate_via_deepl(prepare_translation_text(text), timeout=20),
+                headline=headline,
+            )
         else:
-            translated = translate_without_deepl(text, timeout=12)
-        if not translation_is_usable(translated, text):
+            translated = translate_without_deepl(text, timeout=12, headline=headline)
+        if not translation_is_usable(translated, text, min_cjk=6 if headline else 15):
             raise ValueError("Translation did not return Chinese")
     except (
         urllib.error.URLError,
@@ -2475,7 +2602,7 @@ def enrich_cn_summaries(
         summary_text = summary_source_text(item)
         title_result = translate_verified(item.title, state, f"{item.section}:title")
         if summary_text == item.title:
-            summary_result = TranslationResult("", True)
+            summary_result = TranslationResult("", False, "缺少可用摘要")
         else:
             summary_result = translate_verified(summary_text, state, f"{item.section}:summary")
         return item, title_result, summary_result
@@ -2490,8 +2617,16 @@ def enrich_cn_summaries(
                 item.translation_error = "; ".join(
                     result.error for result in (title, summary) if not result.verified
                 )
-                item.cn_title = trim_title(title.text, 64) if title.verified else ""
-                item.cn_summary = trim_title(summary.text, 240) if summary.verified else ""
+                item.cn_title = title.text if title.verified else ""
+                item.cn_summary = summary.text if summary.verified else ""
+                if item.cn_summary and chinese_text_problems(item.cn_summary, min_cjk=15):
+                    item.translation_verified = False
+                    item.translation_error = (item.translation_error + "; " if item.translation_error else "") + "摘要不可用"
+                if item.cn_title and item.cn_summary and (
+                    item.cn_summary.rstrip("。") == item.cn_title.rstrip("。")
+                ):
+                    item.translation_verified = False
+                    item.translation_error = (item.translation_error + "; " if item.translation_error else "") + "摘要与标题相同"
             except Exception as exc:
                 item.translation_verified = False
                 item.translation_error = error_reason(exc)
@@ -2584,19 +2719,39 @@ def call_llm_json(
             diagnostics.append(f"LLM {cache_namespace}：忽略未通过内容校验的缓存")
 
         for index, (protocol, url) in enumerate(endpoints):
-            try:
-                response = post_json(
-                    url,
-                    llm_request_payload(protocol, system_prompt, serialized_payload),
-                    timeout=OPENAI_TIMEOUT,
-                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-                )
-            except urllib.error.HTTPError as exc:
-                if index == 0 and len(endpoints) > 1 and is_missing_llm_route(exc):
-                    diagnostics.append(f"LLM {cache_namespace}：{protocol} 端点不可用（HTTP {exc.code}），尝试另一接口")
-                    exc.close()
-                    continue
-                raise
+            response = None
+            for attempt in range(3):
+                try:
+                    response = post_json(
+                        url,
+                        llm_request_payload(protocol, system_prompt, serialized_payload),
+                        timeout=OPENAI_TIMEOUT,
+                        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                    )
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code in {500, 502, 503, 504} and attempt < 2:
+                        diagnostics.append(
+                            f"LLM {cache_namespace}：HTTP {exc.code}，{attempt + 1} 秒后重试同一接口"
+                        )
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                    if index == 0 and len(endpoints) > 1 and is_missing_llm_route(exc):
+                        diagnostics.append(
+                            f"LLM {cache_namespace}：{protocol} 端点不可用（HTTP {exc.code}），尝试另一接口"
+                        )
+                        exc.close()
+                        response = None
+                        break
+                    raise
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    if attempt < 2:
+                        diagnostics.append(f"LLM {cache_namespace}：超时，{attempt + 1} 秒后重试同一接口")
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                    raise
+            if response is None:
+                continue
             parsed = extract_json_payload(llm_response_text(protocol, response))
             if cache_validator is None or cache_validator(parsed):
                 with TRANSLATION_CACHE_LOCK:
@@ -2648,13 +2803,35 @@ def validated_enrichment(
         if not isinstance(summary, str) or not has_cjk(summary):
             issues[item_id] = "缺少有效中文摘要"
             continue
-        title, summary = normalize_whitespace(title), normalize_whitespace(summary)
-        if title == summary:
+        title = polish_chinese_text(title, headline=True)
+        summary = polish_chinese_text(summary, headline=False)
+        title_problem = chinese_text_problems(title, min_cjk=6)
+        summary_problem = chinese_text_problems(summary, min_cjk=15)
+        if title_problem:
+            issues[item_id] = "标题不合格：" + title_problem
+            continue
+        if summary_problem:
+            issues[item_id] = "摘要不合格：" + summary_problem
+            continue
+        if title.rstrip("。") == summary.rstrip("。"):
             issues[item_id] = "摘要与标题相同"
             continue
         valid[item_id] = (title, summary)
         issues.pop(item_id, None)
     return valid, issues
+
+
+ITEM_ENRICHMENT_PROMPT = (
+    "你是中文新闻编辑，只根据输入材料改写，不补充材料里没有的事实。输出简体中文 JSON。"
+    "必须为每个输入 ID 返回且仅返回一条，保留原始 ID，不得遗漏、重复或改号。"
+    "cn_title：一句完整的短标题。不要标题党，不要省略号。"
+    "不要用引号包住人名、地名、机构名或缩写。作品名（歌曲、专辑、电影、剧集）才用《》。"
+    "summary_zh：1 到 3 句白话。先写清发生了什么（人物、作品、平台、地点、时间、数字，只用输入里有的事实），"
+    "再用一句说明这件事和音乐发行、内容传播、版权或创作者运营的具体关系。"
+    "不要抒情，不要故事腔，不要比喻，不要写「值得关注」「引发热议」「可借势」。"
+    "常见公众人物用通用中文译名；不常见的人名、厂牌和品牌保留英文原文，两边不要加引号。"
+    "摘要必须比标题多出事实，不能只复述标题，也不能只写「点击查看」「阅读更多」这类引导句。"
+)
 
 
 def enrich_items_with_llm(
@@ -2689,15 +2866,7 @@ def enrich_items_with_llm(
             }
         )
 
-    system_prompt = (
-        "你是海外新闻编辑，只处理已经给出的新闻，输出简体中文 JSON。"
-        "必须为每个输入 ID 返回且仅返回一条结果，保留原始 ID，不得遗漏、重复、改号或自行筛选新闻。"
-        "cn_title 是一句短标题，不抒情。"
-        "summary_zh 用 1 到 3 句白话：先写清发生了什么（人物、作品、平台、地点、时间、数字，只用输入里有的事实），"
-        "再写一句这件事和音乐发行、内容传播、版权或创作者运营的具体关系。"
-        "不要故事腔，不要比喻，不要「值得关注」「引发热议」「可借势」这类空话，不要复述标题。"
-        "不确定的事实不要补。"
-    )
+    system_prompt = ITEM_ENRICHMENT_PROMPT
     payload = {
         "goal": "生成下午播报所需的中文情报条目",
         "items": payload_items,
@@ -2773,7 +2942,8 @@ def fold_music_news(sections: dict[str, list[NewsItem]]) -> None:
         item for item in extra
         if not contains_any(
             f"{item.title} {item.summary}",
-            ("burglary", "burglar", "shot", "shooting", "hospitalized", "arrested", "lawsuit", "divorce"),
+            ("burglary", "burglar", "burglars", "shot", "shooting", "hospitalized", "arrested",
+             "lawsuit", "divorce", "playlist", "vampire", "selects"),
         )
     ]
     sections.setdefault("head_releases", []).extend(kept)
@@ -2922,9 +3092,39 @@ def balance_politics(items: list[NewsItem]) -> list[NewsItem]:
     return picked[:limit]
 
 
+def mix_outlets(items: list[NewsItem], limit: int = 5, per_source: int = 3) -> list[NewsItem]:
+    """Fill a section from more than one outlet when the pool has them."""
+    if len({item.source_name for item in items}) <= 1:
+        return items[:limit]
+    buckets: dict[str, list[NewsItem]] = {}
+    order: list[str] = []
+    for item in items:
+        buckets.setdefault(item.source_name, []).append(item)
+        if item.source_name not in order:
+            order.append(item.source_name)
+    picked: list[NewsItem] = []
+    while len(picked) < limit:
+        progressed = False
+        for name in order:
+            bucket = buckets[name]
+            if not bucket:
+                continue
+            if sum(1 for chosen in picked if chosen.source_name == name) >= per_source:
+                continue
+            picked.append(bucket.pop(0))
+            progressed = True
+            if len(picked) >= limit:
+                break
+        if not progressed:
+            break
+    return picked
+
+
 def take_diverse(section: str, items: list[NewsItem]) -> list[NewsItem]:
     limit = SECTION_LIMITS.get(section, 3)
     ordered = sorted(items, key=item_score_key, reverse=True)
+    if section in {"music_ai_industry", "social_trends"} and len({item.source_name for item in ordered}) > 1:
+        return mix_outlets(ordered, limit=min(5, limit), per_source=3)
     if section == "politics":
         return balance_politics(ordered)
     if section not in {"head_releases", "music_ai_industry", "social_trends", "culture_art"}:
@@ -3313,9 +3513,8 @@ def passes_business_gate(section: str, text: str, business_score: float) -> bool
         # 政治新闻不要求与业务强绑定，只要通过 min_score 即可入选
         return True
     if section == "social_trends":
-        # 高分纯病毒事件（business_score≥7.5）直接通过，无需命中特定词
-        if business_score >= 7.5:
-            return True
+        if contains_any(text, ("wordle", "crossword", "spelling bee", "quordle")):
+            return False
         return contains_any(
             text,
             (
@@ -3327,33 +3526,16 @@ def passes_business_gate(section: str, text: str, business_score: float) -> bool
                 "remix",
                 "creator",
                 "ai",
-                "viral",
                 "meme",
-                "reaction",
-                "debate",
-                "fandom",
-                "parody",
-                "easter egg",
-                "celebrity",
                 "concert",
-                "drama",
-                "beef",
-                "feud",
-                "cancel",
-                "controversy",
-                "backlash",
-                "fan",
-                "discourse",
-                "cringe",
-                "wholesome",
-                "stan",
-                "trend",
                 "tiktok",
                 "instagram",
-                "twitter",
                 "youtube",
-                "reddit",
-                "challenge",
+                "spotify",
+                "copyright",
+                "streaming",
+                "algorithm",
+                "influencer",
             ),
         )
     if section == "culture_art":
@@ -3535,8 +3717,18 @@ def filter_items_for_source(
             continue
         if source.exclude_keywords and contains_any(full_text, source.exclude_keywords):
             continue
+        if contains_any(full_text, ("wordle", "crossword", "spelling bee", "quordle", "trivia quiz", "cmu selects")):
+            continue
         if source.section == "social_trends" and contains_any(
-            full_text, ("wordle", "crossword", "best gadgets", "gift guide", "prime day", "nfl", "nba"),
+            full_text, ("best gadgets", "gift guide", "prime day", "nfl", "nba", "crypto", "casino", "gambling", "best video games", "best games"),
+        ):
+            continue
+        if source.key == "soompi" and source.include_keywords and not contains_any(title, source.include_keywords):
+            continue
+        if source.section in {"head_releases", "music_news"} and contains_any(
+            full_text,
+            ("burglar", "burglars", "thief", "thieves", "jumps from", "jump from a window",
+             "cmu selects", "honest playlist", "playlist", "racist comment", "racist comments"),
         ):
             continue
 
@@ -3563,11 +3755,13 @@ def filter_items_for_source(
         ):
             continue
 
-        if not is_item_in_report_window(item["published_at"], report_dt):
+        if not is_item_in_report_window(
+            item["published_at"], report_dt, hours=source.freshness_hours,
+        ):
             continue
 
         age_days = item_age_in_days(item["published_at"], report_dt)
-        if age_days > source.max_age_days:
+        if age_days > max(source.max_age_days, source.freshness_hours / 24):
             continue
 
         if source.section == "head_releases" and not contains_any(full_text, HEAD_RELEASE_INCLUDE):
@@ -3624,7 +3818,7 @@ def audit_feed_item(source: FeedSource, item: dict[str, Any], report_dt: datetim
     full_text = f"{item.get('title', '')} {item.get('summary', '')}"
     business_score, reasons = business_relevance_score(source.section, full_text)
     published_at = item.get("published_at")
-    in_window = is_item_in_report_window(published_at, report_dt)
+    in_window = is_item_in_report_window(published_at, report_dt, hours=source.freshness_hours)
     return {
         "source_key": source.key,
         "source_name": source.name,
@@ -3870,7 +4064,8 @@ def fetch_price_alerts(
             return None, None, f"{tracker['name']} 抓取失败: {exc}"
 
         offers = extract_price_offers(raw_html, tracker["plans"])
-        if not offers:
+        offer_blob = " ".join(offers).lower()
+        if not offers or any(token in offer_blob for token in ("sign up", "log in", "download", "support")):
             return None, None, f"{tracker['name']} 未识别到价格结构"
 
         fingerprint = hashlib.sha256("\n".join(offers).encode("utf-8")).hexdigest()
@@ -3934,37 +4129,25 @@ def trim_title(title: str, max_len: int = 110) -> str:
     return title[: max_len - 1].rstrip() + "…"
 
 
-def trim_headline(title: str, max_len: int = 84) -> str:
-    """Keep a full clause. Do not stop in the middle of a name or a number."""
-    title = normalize_whitespace(title)
+def trim_headline(title: str, max_len: int = 56) -> str:
+    """Shorten a headline on a clause boundary, without an ellipsis."""
+    title = polish_chinese_text(title, headline=True)
     if len(title) <= max_len:
         return title
     cut = title[:max_len]
-    for closer, opener in (("”", "“"), ("》", "《"), ("'", "'"), ('"', '"')):
-        if cut.count(opener) > cut.count(closer):
-            index = title.find(closer, len(cut))
-            if 0 <= index < max_len + 16:
-                cut = title[: index + 1]
     for separator in ("。", "，", "、", "；", "：", " "):
         index = cut.rfind(separator)
-        if index >= int(max_len * 0.6):
+        if index >= int(max_len * 0.55):
             cut = cut[:index]
             break
-    cut = cut.rstrip("，、；： ")
-    return cut if len(cut) == len(title) else cut + "…"
+    return cut.rstrip("，、；： ")
 
 
 def display_item_title(item: NewsItem) -> str:
-    # 优先中文标题，其次中文摘要（比英文标题好），最后才用英文标题
     if item.cn_title and has_cjk(item.cn_title):
-        title = normalize_whitespace(item.cn_title)
-        if title.count("「") >= 4 or "「「" in title:
-            if item.cn_summary and has_cjk(item.cn_summary):
-                return trim_headline(first_sentence(scrub_boilerplate(item.cn_summary), 80), 72)
-        return title
+        return trim_headline(item.cn_title)
     if item.cn_summary and has_cjk(item.cn_summary):
-        return normalize_whitespace(item.cn_summary)
-    # 英文标题兜底：至少保证有内容
+        return trim_headline(first_sentence(item.cn_summary, 42))
     return normalize_whitespace(item.title)
 
 
@@ -3985,17 +4168,36 @@ def drop_repeated_lead(text: str) -> str:
     return text
 
 
+def complete_sentences(text: str, limit: int = 2) -> str:
+    parts = re.split(r"(?<=[。！？])", text or "")
+    kept: list[str] = []
+    dangling = ("由于。", "而且。", "以及。", "和。", "的。", "在。", "为。")
+    for part in parts:
+        part = part.strip()
+        if not part or part[-1] not in "。！？":
+            break
+        if part.endswith(dangling) or re.match(r"^[0-9(（]", part):
+            continue
+        if "了解更多" in part or "阅读更多" in part:
+            continue
+        if len(re.findall(r"[\u4e00-\u9fff]", part)) < 12:
+            continue
+        kept.append(part)
+        if len(kept) >= limit:
+            break
+    return "".join(kept)
+
+
 def concise_item_summary(item: NewsItem) -> str:
-    summary = scrub_boilerplate(item.cn_summary) if item.cn_summary else ""
+    summary = polish_chinese_text(item.cn_summary, headline=False) if item.cn_summary else ""
     summary = drop_repeated_lead(summary)
-    summary = first_sentence(summary, max_len=180)
-    if summary and not has_cjk(summary):
-        summary = ""
+    summary = complete_sentences(summary, 2)
+    if chinese_text_problems(summary, min_cjk=15):
+        return ""
     title = display_item_title(item)
-    if summary and title:
-        if summary == title or summary.startswith(title[: min(12, len(title))]):
-            summary = ""
-    return trim_title(summary, 180)
+    if summary and title and summary.rstrip("。") == title.rstrip("。"):
+        return ""
+    return summary
 
 
 def default_why_it_matters(item: NewsItem) -> str:
@@ -4054,7 +4256,12 @@ def section_item_lines(item: NewsItem, mode: str) -> list[str]:
 
 
 def render_news_items(items: list[NewsItem]) -> str:
-    return "\n\n".join("\n".join(section_item_lines(item, "standard")) for item in items)
+    blocks = []
+    for item in items:
+        if not concise_item_summary(item):
+            continue
+        blocks.append("\n".join(section_item_lines(item, "standard")))
+    return "\n\n".join(blocks)
 
 
 def holiday_group_title(bucket: str) -> str:
