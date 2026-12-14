@@ -35,10 +35,23 @@ class TranslationTests(unittest.TestCase):
         state = {'translation_cache': {old_key: text}}
         with patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
              patch.object(report, 'DEEPL_API_KEY', ''), \
-             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError):
+             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError), \
+             patch.object(report, 'translate_via_mymemory', side_effect=TimeoutError):
             result = report.translate_verified(text, state, 'title')
         self.assertFalse(result.verified)
         self.assertEqual(len(state['translation_cache']), 1)
+
+    def test_google_failure_falls_back_to_mymemory(self):
+        state = {}
+        with patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
+             patch.object(report, 'DEEPL_API_KEY', ''), \
+             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError), \
+             patch.object(report, 'translate_via_mymemory', return_value='艺人发行新专辑') as fallback:
+            result = report.translate_verified('New album', state, 'title')
+        self.assertTrue(result.verified)
+        self.assertEqual(result.text, '艺人发行新专辑')
+        self.assertEqual(fallback.call_count, 1)
+        self.assertIn('艺人发行新专辑', state['translation_cache'].values())
 
     def test_only_successful_translation_is_cached(self):
         state = {}
@@ -61,7 +74,8 @@ class TranslationTests(unittest.TestCase):
             with self.subTest(value=value), \
                  patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
                  patch.object(report, 'DEEPL_API_KEY', ''), \
-                 patch.object(report, 'translate_via_google_unofficial', return_value=value):
+                 patch.object(report, 'translate_via_google_unofficial', return_value=value), \
+                 patch.object(report, 'translate_via_mymemory', return_value=value):
                 state = {}
                 self.assertFalse(report.translate_verified('New album', state, 'title').verified)
                 self.assertEqual(state['translation_cache'], {})
@@ -168,6 +182,7 @@ class PipelineTests(unittest.TestCase):
         patches = [
             patch.object(report, 'DATA_DIR', self.data),
             patch.object(report, 'STATE_PATH', self.data / 'state.json'),
+            patch.object(report, 'ARCHIVE_DIR', self.data / 'archive'),
             patch.object(report, 'OPENAI_API_KEY', 'test-key'),
             patch.object(report, 'OPENAI_BASE_URL', 'https://example.invalid/v1'),
             patch.object(report, 'OPENAI_MODEL', 'test-model'),
@@ -185,6 +200,8 @@ class PipelineTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def translate(self, text, state, namespace):
+        if getattr(self, 'fail_text', None) and self.fail_text in text:
+            return report.TranslationResult(text, False, '返回内容为空、格式错误或缺少必要字段')
         if not self.translation_ok:
             return report.TranslationResult(text, False, '请求超时')
         return report.TranslationResult('直接翻译标题' if namespace.endswith(':title') else '直接翻译摘要，包含发行时间与曲目数量。', True)
@@ -479,6 +496,39 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('缺少合格信源', status['errors'])
         self.assertEqual(self.sent, [])
         self.assertNotIn('last_sent_date', self.saved_state().get('delivery', {}))
+
+    def test_partial_translation_failure_still_sends_verified_news_with_link(self):
+        bad = news_item()
+        bad.title = 'Untranslated politics headline'
+        bad.summary = 'A government statement about a treaty.'
+        bad.link = 'https://example.invalid/politics'
+        bad.section = 'politics'
+        bad.source_key = 'bbc_world'
+        self.sections['politics'] = [bad]
+        self.fail_text = 'Untranslated politics headline'
+        self.failing_stage = 'item_enrichment'
+        code, status = self.run_report('--send')
+        self.assertEqual(code, 0)
+        self.assertEqual(status['mode'], 'direct_translation')
+        message = json.dumps(self.sent[0], ensure_ascii=False)
+        self.assertIn('直接翻译标题', message)
+        self.assertIn('[原文](https://example.invalid/news)', message)
+        self.assertNotIn('example.invalid/politics', message)
+        archive = self.data / 'archive' / '2026' / '10' / '2026-10-28.md'
+        self.assertTrue(archive.exists())
+        self.assertIn('[原文](https://example.invalid/news)', archive.read_text())
+        self.assertIn('已剔除 1 条', ''.join(status['notes']))
+
+    def test_sent_story_is_not_repeated_the_next_day(self):
+        self.assertEqual(self.run_report('--send')[0], 0)
+        self.sent.clear()
+        with patch('sys.argv', ['main.py', '--date', '2026-10-29', '--send']):
+            code = report.main()
+        status = json.loads((self.data / 'run_status.json').read_text())
+        self.assertEqual(code, 4)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any('无合格条目' in error for error in status['errors']))
+        self.assertTrue(any('去重跳过' in note for note in status['notes']))
 
 
 if __name__ == '__main__':
