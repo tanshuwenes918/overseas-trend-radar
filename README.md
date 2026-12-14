@@ -1,8 +1,8 @@
 # 海外舆情飞书雷达
 
-每天从固定的海外新闻订阅源抓取内容，筛选、翻译并生成中文日报，通过飞书群机器人发送。面向音乐与内容运营，使用 GitHub Actions 定时执行，无第三方 Python 包依赖。
+每天从固定的海外新闻订阅源抓取内容，筛选、翻译并生成中文日报，通过飞书群机器人发送。面向音乐与内容运营，使用 GitHub Actions 定时执行，无第三方 Python 包依赖。日报只收录新闻，不写背景知识条目。
 
-日报按有内容的栏目展示：**头部发行、AI·产业动向、社媒热点、文化·艺术界、国际政坛、节庆预警、运营建议**。新闻条目展示标题、摘要和信源名；原文链接保存在运行产物中。
+日报按有内容的栏目展示：**头部发行、AI·产业动向、社媒热点、文化·艺术界、国际政坛、节庆预警、运营建议**。每条新闻是一句约 30–60 字的中文要点（谁、做了什么、关键数字，以及和音乐或内容运营的关系），后面是信源名和可点击的原文链接。要点来自网页正文，不复述 RSS 导语。飞书消息使用卡片 JSON 2.0：标题栏、分栏、分隔线和灰色页脚。同一事件不会在当天的不同栏目里重复，近 14 天已经发送过的事件也不会再出现。
 
 ## 日常使用
 
@@ -51,7 +51,9 @@
 | `OPENAI_API_KEY` | 完整日报需要 | 模型接口密钥 |
 | `OPENAI_BASE_URL` | 完整日报需要 | OpenAI 兼容的 Responses 或 Chat Completions 接口地址 |
 | `OPENAI_MODEL` | 完整日报需要 | 服务商实际支持的模型名 |
-| `DEEPL_API_KEY` | 可选 | 基础翻译使用 DeepL；未配置时使用 Google 非官方翻译接口 |
+| `DEEPL_API_KEY` | 可选 | 基础翻译优先使用 DeepL。未配置时先用 Google 非官方接口，失败再用 MyMemory。不需要为这次修复重新填写 |
+
+模型接口返回 HTTP 503 表示服务暂时不可用，不是密钥缺失。密钥仍配置在仓库 Secrets 里时不必重填。只有 Summary 里出现 HTTP 401 或 403 时，才需要在 **Settings → Secrets and variables → Actions** 更新对应的 `OPENAI_API_KEY`。飞书继续使用现有的 `FEISHU_WEBHOOK_URL`，不要另加 webhook。
 
 模型配置三项需要同时填写。`OPENAI_BASE_URL` 支持以下格式：
 
@@ -67,17 +69,18 @@
 
 ## 日报如何生成
 
-1. **抓取信源。** 从代码配置的新闻 RSS 获取标题、摘要、时间和链接，再尝试提取网页文字补充摘要。另行获取公共假期和订阅价格快照。
+1. **抓取信源。** 从代码配置的新闻 RSS 获取标题、导语、时间和链接，再抓取网页并抽出正文前几段。导语只用于对照，不直接当摘要。另行获取公共假期和订阅价格快照。
 2. **规则筛选。** 按时间窗口、栏目关键词、排除词、相关性和新鲜度评分，清理重复标题，各新闻栏目最多保留 6 条候选。
-3. **基础翻译。** 翻译标题与独立摘要，只缓存确认成功的中文译文。
-4. **模型加工。** 根据已有材料改写中文标题与摘要、精选归类，并生成运营建议。模型不会自行联网扩展信源；任一模型环节失败时，改用独立保存的基础翻译结果。
-5. **总量与质量检查。** 新闻、节庆、价格信息合计最多 36 条；先为节庆和价格预留位置，再按原有新闻评分保留其余条目。检查总量、信源及部分栏目的相关性等条件。
-6. **发送与保存。** 生成飞书卡片，确认成功回执后记录报告日期；保存翻译、模型和价格缓存及审计文件。
+3. **基础翻译。** 没有模型时，把正文里不同于导语的事实译成一句中文要点。译不出、过短、过长或几乎是导语复述的条目会丢掉。
+4. **模型加工。** 把正文交给模型，要求一句 30–60 字的要点，并检查它不是导语的近义复述。模型不会自行联网；加工失败时改用基础翻译。运营建议单独成块。
+5. **总量与质量检查。** 新闻、节庆、价格信息合计最多 36 条；先为节庆和价格预留位置，再按原有新闻评分保留其余条目。同一信源在一个栏目里优先不超过 2 条；国际政坛在有其他地区新闻时，美国媒体最多占 2 条。检查总量、信源及部分栏目的相关性等条件。
+6. **发送与保存。** 生成飞书卡片，确认成功回执后记录报告日期和已覆盖事件；把当天日报写入 `archive/YYYY/MM/YYYY-MM-DD.md`。定时任务会把这个文件提交回 `main`，仓库因此保持有活动，避免 GitHub 在公开仓库连续约 60 天没有提交后自动停用定时工作流。保存翻译、模型和价格缓存及审计文件。缓存条目过多时只保留较新的 800 条。
 
 ### 时间口径
 
-- 定时表达式为 `20 1 * * *`，计划在**北京时间每天 09:20**触发。GitHub 调度可能延迟，不保证准点送达。
-- 报告默认包含**前一自然日全天，以及报告当天 09:20 及之前**发布的合格新闻。即使任务下午运行，截止时间也不随启动时间后移。
+- 定时表达式为 `20 1 * * *`，计划在**北京时间每天 09:20**触发。GitHub 调度可能延迟数小时，不保证准点送达；延迟本身不会再把下一天的发送名额占掉。
+- 定时运行如果在北京时间 09:20 之前才启动，视为前一天槽位延误跨过了零点，报告日期记为**前一天**。09:20 及之后启动的定时运行，报告日期就是当天。手动运行仍按当天或 `report_date` 处理。
+- 报告收录截止时刻前 **48 小时**内的合格新闻。截止时刻固定为报告日北京时间 09:20，不随任务实际启动时间后移。
 - 节庆展示当天、未来 7 天内，以及提前 25–35 天的提醒，并按代码中的节庆条件筛选。
 - 价格观察覆盖 Spotify、Apple Music、Amazon Music 的美国官方页面。首次建立快照；之后识别到价格结构变化时加入日报。
 
@@ -85,12 +88,14 @@
 
 | 类别 | 代表信源 |
 | --- | --- |
-| 头部发行 | Sony Music、Warner Music Group、Universal Music Group、Billboard、Pitchfork、NME |
-| AI／产业 | Music Business Worldwide、TechCrunch AI、The Verge AI |
-| 社媒热点 | Daily Dot、Mashable、Reddit、Know Your Meme、TMZ |
-| 文化艺术 | Variety、Deadline、The Hollywood Reporter、The Guardian |
-| 国际政坛 | The Hill、NPR、BBC、The Guardian 等 |
+| 头部发行 | Sony Music、Warner Music Group、Billboard、Pitchfork、NME、The Guardian Music、Remezcla、Billboard Latin、DJ Mag、Le Monde Musiques、Soompi、Rolling Stone en Español |
+| AI／产业 | Music Business Worldwide、Music Ally、Complete Music Update、Spotify Newsroom；TechCrunch AI 与 The Verge AI 只保留和音乐、影视或创作者产业有关的条目 |
+| 社媒热点 | Daily Dot、Mashable、BuzzFeed、Know Your Meme、TMZ、Variety Digital、Social Media Today |
+| 文化艺术 | Variety、Deadline、The Hollywood Reporter、The Guardian、Hyperallergic、El País Cultura |
+| 国际政坛 | BBC、The Guardian、Al Jazeera、DW、France 24、BBC Latin America、The Hill、NPR |
 | 节庆 | Nager.Date 公共假期 API |
+
+已停用的信源：Universal Music 官方 RSS、BrooklynVegan 旧分类地址、Hyperallergic 旧地址、Reuters World、AP Politics、Reddit r/popular。前三个已换成仍可访问的地址或同等音乐信源；路透和美联社的旧域名已失效，国际政坛改由 BBC、卫报、半岛、德国之声和 France 24 等补上，避免整栏都是美国政治。Reddit 热门榜返回 404，已从社媒栏目移除。
 
 完整列表以 [main.py](main.py) 中的 `FEED_SOURCES`、`HOLIDAY_COUNTRIES` 和 `PRICE_TRACKERS` 为准。信源可用性和 RSS 保留范围会影响当日覆盖；社媒栏目主要依赖报道和订阅源，并非各平台实时热榜的完整监控。
 

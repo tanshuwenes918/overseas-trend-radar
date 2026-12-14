@@ -23,6 +23,10 @@ def news_item():
         source_key='test', source_name='Test Music', section='head_releases',
         title='Artist announces a new album', link='https://example.invalid/news',
         summary='The album arrives in June with twelve tracks.',
+        article_excerpt=(
+            'Streaming editors have reserved homepage slots for the Artist single from the June release. '
+            'The label will pitch that twelve-song set to playlist teams this week.'
+        ),
         published_at=datetime(2026, 10, 27, 12, tzinfo=ZoneInfo('Asia/Shanghai')),
         priority=100, tag='专辑', score=100, business_score=10,
     )
@@ -35,10 +39,23 @@ class TranslationTests(unittest.TestCase):
         state = {'translation_cache': {old_key: text}}
         with patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
              patch.object(report, 'DEEPL_API_KEY', ''), \
-             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError):
+             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError), \
+             patch.object(report, 'translate_via_mymemory', side_effect=TimeoutError):
             result = report.translate_verified(text, state, 'title')
         self.assertFalse(result.verified)
         self.assertEqual(len(state['translation_cache']), 1)
+
+    def test_google_failure_falls_back_to_mymemory(self):
+        state = {}
+        with patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
+             patch.object(report, 'DEEPL_API_KEY', ''), \
+             patch.object(report, 'translate_via_google_unofficial', side_effect=TimeoutError), \
+             patch.object(report, 'translate_via_mymemory', return_value='艺人发行新专辑') as fallback:
+            result = report.translate_verified('New album', state, 'title')
+        self.assertTrue(result.verified)
+        self.assertEqual(result.text, '艺人发行新专辑')
+        self.assertEqual(fallback.call_count, 1)
+        self.assertIn('艺人发行新专辑', state['translation_cache'].values())
 
     def test_only_successful_translation_is_cached(self):
         state = {}
@@ -61,7 +78,8 @@ class TranslationTests(unittest.TestCase):
             with self.subTest(value=value), \
                  patch.object(report, 'REMOTE_TRANSLATION_ENABLED', True), \
                  patch.object(report, 'DEEPL_API_KEY', ''), \
-                 patch.object(report, 'translate_via_google_unofficial', return_value=value):
+                 patch.object(report, 'translate_via_google_unofficial', return_value=value), \
+                 patch.object(report, 'translate_via_mymemory', return_value=value):
                 state = {}
                 self.assertFalse(report.translate_verified('New album', state, 'title').verified)
                 self.assertEqual(state['translation_cache'], {})
@@ -70,10 +88,7 @@ class TranslationTests(unittest.TestCase):
         sections = report.empty_report_sections()
         item = news_item()
         sections['head_releases'] = [item]
-        with patch.object(report, 'translate_verified', side_effect=[
-            report.TranslationResult('艺人发行专辑', True),
-            report.TranslationResult(item.summary, False, '请求超时'),
-        ]):
+        with patch.object(report, 'translate_verified', return_value=report.TranslationResult(item.summary, False, '请求超时')):
             report.enrich_cn_summaries(sections, {}, [])
         self.assertFalse(item.translation_verified)
         self.assertIn('请求超时', item.translation_error)
@@ -168,6 +183,7 @@ class PipelineTests(unittest.TestCase):
         patches = [
             patch.object(report, 'DATA_DIR', self.data),
             patch.object(report, 'STATE_PATH', self.data / 'state.json'),
+            patch.object(report, 'ARCHIVE_DIR', self.data / 'archive'),
             patch.object(report, 'OPENAI_API_KEY', 'test-key'),
             patch.object(report, 'OPENAI_BASE_URL', 'https://example.invalid/v1'),
             patch.object(report, 'OPENAI_MODEL', 'test-model'),
@@ -185,9 +201,13 @@ class PipelineTests(unittest.TestCase):
             self.addCleanup(item.stop)
 
     def translate(self, text, state, namespace):
+        if getattr(self, 'fail_text', None) and self.fail_text in text:
+            return report.TranslationResult(text, False, '返回内容为空、格式错误或缺少必要字段')
         if not self.translation_ok:
             return report.TranslationResult(text, False, '请求超时')
-        return report.TranslationResult('直接翻译标题' if namespace.endswith(':title') else '直接翻译摘要，包含发行时间与曲目数量。', True)
+        return report.TranslationResult(
+            '直接翻译标题写明新专辑将于六月发行，共十二首歌，会影响当周歌单推荐。', True,
+        )
 
     def post(self, url, payload, **kwargs):
         if url == WEBHOOK:
@@ -198,15 +218,18 @@ class PipelineTests(unittest.TestCase):
         content = json.loads(messages[-1]['content'])
         if 'goal' in content:
             stage = 'item_enrichment'
-            result = {'items': [dict(id=item['id'], cn_title='模型加工标题', summary_zh='模型加工摘要，介绍专辑的发行安排。')
-                                for item in content['items'] if item['id'] not in self.omitted_enrichment_ids]}
+            result = {'items': [dict(
+                id=item['id'], cn_title='模型加工标题',
+                summary_zh='模型加工摘要写明艺人新专辑将于六月发行，共十二首歌，会影响当周推荐位。',
+            ) for item in content['items'] if item['id'] not in self.omitted_enrichment_ids]}
         elif 'section_limits' in content:
             stage = 'editorial_selection'
-            result = {'items': [dict(id='item_1', section='head_releases', cn_title='模型精选标题', summary_zh='模型精选摘要，介绍专辑的具体安排。')]}
+            picked = '模型精选标题写明新专辑将于六月发行，共十二首歌，会影响当周歌单和推荐。'
+            result = {'items': [dict(id='item_1', section='head_releases', cn_title='模型精选标题', summary_zh=picked)]}
             if self.editorial_echo_all:
                 result = {'items': [dict(id=item['id'], section=item['section'],
                                         cn_title=f"模型精选标题{item['id']}",
-                                        summary_zh='模型精选摘要，介绍专辑的具体安排。') for item in content['items']]}
+                                        summary_zh=picked) for item in content['items']]}
         else:
             stage = 'action_plan'
             result = {'app_actions': ['为这张专辑准备推荐位。'], 'social_actions': [], 'localization_actions': [], 'watchouts': []}
@@ -249,7 +272,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(url.endswith('/responses') for url, _ in self.model_calls))
         self.assertTrue(all('input' in payload and 'messages' not in payload for _, payload in self.model_calls))
         self.assertIn('模型精选标题', json.dumps(self.sent[0], ensure_ascii=False))
-        self.assertIn('【运营建议】', json.dumps(self.sent[0], ensure_ascii=False))
+        self.assertIn('💡 运营建议', json.dumps(self.sent[0], ensure_ascii=False))
 
     def test_enrichment_transport_failure_sends_verified_direct_translation(self):
         self.failing_stage = 'item_enrichment'
@@ -261,7 +284,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('直接翻译版', message)
         self.assertIn('直接翻译标题', message)
         self.assertNotIn('模型加工标题', message)
-        self.assertNotIn('【运营建议】', message)
+        self.assertNotIn('💡 运营建议', message)
         self.assertNotIn('secret-key-must-not-leak', (self.data / 'diagnostics.json').read_text())
 
     def test_editorial_failure_preserves_ai_news_and_still_generates_actions(self):
@@ -271,10 +294,10 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(status['mode'], 'ai_partial')
         self.assertIn('HTTP 401', status['llm_failures']['editorial_selection'])
         message = json.dumps(self.sent[0], ensure_ascii=False)
-        self.assertIn('模型加工标题', message)
+        self.assertIn('模型加工摘要', message)
         self.assertNotIn('直接翻译版', message)
         self.assertNotIn('直接翻译标题', message)
-        self.assertIn('【运营建议】', message)
+        self.assertIn('💡 运营建议', message)
         self.assertEqual(len(self.model_calls), 3)
 
     def test_action_failure_preserves_selected_ai_news_without_suggestions(self):
@@ -287,7 +310,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('模型精选标题', message)
         self.assertNotIn('直接翻译版', message)
         self.assertNotIn('直接翻译标题', message)
-        self.assertNotIn('【运营建议】', message)
+        self.assertNotIn('💡 运营建议', message)
 
     def test_malformed_llm_outputs_cannot_be_reported_as_normal(self):
         for stage in ('item_enrichment', 'editorial_selection', 'action_plan'):
@@ -346,9 +369,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(status['mode'], 'ai_partial')
         message = json.dumps(self.sent[0], ensure_ascii=False)
-        self.assertIn('模型加工标题', message)
+        self.assertIn('模型加工摘要', message)
         self.assertNotIn('无效精选污染', message)
-        self.assertIn('【运营建议】', message)
+        self.assertIn('💡 运营建议', message)
 
     def test_one_unrepaired_item_keeps_29_ai_items_and_excludes_missing_candidate(self):
         original_items = []
@@ -387,7 +410,7 @@ class PipelineTests(unittest.TestCase):
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertNotIn('直接翻译版', message)
         self.assertNotIn('直接翻译标题', message)
-        self.assertIn('【运营建议】', message)
+        self.assertIn('💡 运营建议', message)
 
     def test_business_rejection_does_not_record_delivery_and_can_be_retried(self):
         self.receipt = {'code': 19024}
@@ -479,6 +502,40 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('缺少合格信源', status['errors'])
         self.assertEqual(self.sent, [])
         self.assertNotIn('last_sent_date', self.saved_state().get('delivery', {}))
+
+    def test_partial_translation_failure_still_sends_verified_news_with_link(self):
+        bad = news_item()
+        bad.title = 'Untranslated politics headline'
+        bad.summary = 'A government statement about a treaty.'
+        bad.link = 'https://example.invalid/politics'
+        bad.section = 'politics'
+        bad.source_key = 'bbc_world'
+        bad.article_excerpt = ''
+        self.sections['politics'] = [bad]
+        self.fail_text = 'Untranslated politics headline'
+        self.failing_stage = 'item_enrichment'
+        code, status = self.run_report('--send')
+        self.assertEqual(code, 0)
+        self.assertEqual(status['mode'], 'direct_translation')
+        message = json.dumps(self.sent[0], ensure_ascii=False)
+        self.assertIn('直接翻译标题', message)
+        self.assertIn('[原文](https://example.invalid/news)', message)
+        self.assertNotIn('example.invalid/politics', message)
+        archive = self.data / 'archive' / '2026' / '10' / '2026-10-28.md'
+        self.assertTrue(archive.exists())
+        self.assertIn('[原文](https://example.invalid/news)', archive.read_text())
+        self.assertIn('已剔除 1 条', ''.join(status['notes']))
+
+    def test_sent_story_is_not_repeated_the_next_day(self):
+        self.assertEqual(self.run_report('--send')[0], 0)
+        self.sent.clear()
+        with patch('sys.argv', ['main.py', '--date', '2026-10-29', '--send']):
+            code = report.main()
+        status = json.loads((self.data / 'run_status.json').read_text())
+        self.assertEqual(code, 4)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any('无合格条目' in error for error in status['errors']))
+        self.assertTrue(any('去重跳过' in note for note in status['notes']))
 
 
 if __name__ == '__main__':

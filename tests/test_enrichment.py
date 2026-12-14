@@ -23,6 +23,10 @@ def make_sections(count=30):
             published_at=datetime(2026, 10, 27, 12, tzinfo=ZoneInfo('Asia/Shanghai')),
             priority=100, tag='新闻', score=100, cn_title=f'原始直译标题{index + 1}',
             cn_summary=f'原始直译摘要{index + 1}，包含新闻的基础信息。',
+            article_excerpt=(
+                f'Executives confirmed a June release and a twelve-song tracklist for story {index + 1}. '
+                'Two streaming services reserved homepage slots for the first single this week.'
+            ),
             translation_verified=True,
         ))
     return sections
@@ -36,7 +40,7 @@ def enriched(item_id):
     return {
         'id': item_id,
         'cn_title': f'模型加工新闻标题{item_id}',
-        'summary_zh': f'这条新闻（{item_id}）说明艺人新作即将发布，并介绍了专辑曲目、发行时间和平台安排，相关细节来自输入材料，可供团队规划后续内容时参考。',
+        'summary_zh': '这条要点说明艺人新专辑将于六月发行，共十二首歌，会影响当周歌单和推荐位',
     }
 
 
@@ -177,7 +181,7 @@ class EnrichmentRepairTests(unittest.TestCase):
                 self.run_enrichment()
         finally:
             error.close()
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.calls), 4)
         self.assertFalse(self.health.llm_failures)
         self.assertIn('item_enrichment', self.health.llm_warnings)
         kept = all_items(self.sections)
@@ -210,7 +214,7 @@ class EnrichmentRepairTests(unittest.TestCase):
                 self.run_enrichment()
         finally:
             error.close()
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 3)
         self.assertIn('item_enrichment', self.health.llm_failures)
         self.assertEqual([asdict(item) for item in all_items(self.sections)], originals)
         self.assertFalse(self.state.get('llm_cache'))
@@ -290,7 +294,7 @@ class LlmCacheValidationTests(unittest.TestCase):
         self.health = report.ReportHealth('2026-10-28')
         with patch.object(report, 'post_json', side_effect=TimeoutError) as post:
             self.assertIsNone(self.call())
-        post.assert_called_once()
+        self.assertEqual(post.call_count, 3)
         self.assertNotIn(key, self.state['llm_cache'])
         self.assertIn('cache_validation', self.health.llm_failures)
 
