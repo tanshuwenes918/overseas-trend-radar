@@ -36,6 +36,14 @@ class WindowAndScheduleTests(unittest.TestCase):
         self.assertFalse(report.is_item_in_report_window(datetime(2026, 12, 14, 9, 21, tzinfo=TZ), report_dt))
         self.assertFalse(report.is_item_in_report_window(None, report_dt))
 
+    def test_schedule_after_midnight_still_files_the_missed_morning(self):
+        args = argparse.Namespace(date=None, timezone="Asia/Shanghai")
+        crossed = datetime(2026, 12, 16, 0, 40, tzinfo=TZ)
+        with patch.object(report, "current_datetime", return_value=crossed), \
+             patch.dict("os.environ", {"GITHUB_EVENT_NAME": "schedule"}):
+            resolved = report.resolve_report_datetime(args)
+        self.assertEqual(resolved.date().isoformat(), "2026-12-15")
+
     def test_schedule_before_cutoff_belongs_to_the_previous_day(self):
         args = argparse.Namespace(date=None, timezone="Asia/Shanghai")
         early = datetime(2026, 12, 14, 0, 28, tzinfo=TZ)
@@ -263,6 +271,15 @@ class CardFormatTests(unittest.TestCase):
         self.assertIn("十二首歌", rendered)
         self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
         self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 80)
+
+    def test_share_bar_and_mid_sentence_openings_are_rejected(self):
+        self.assertTrue(report.key_line_problems("请重试封面图片后，普京仍在峰会上否认俄罗斯入侵乌克兰的说法"))
+        self.assertIn("句子残缺", report.key_line_problems("他的持续影响力提醒我们，艺术表达可以帮助更多听众感到被接纳和重视"))
+        cleaned = report.strip_page_chrome(
+            "Rosalía will premiere a concert film of the LUX tour. Share on WhatsApp Copy link 2 hours ago"
+        )
+        self.assertIn("concert film", cleaned)
+        self.assertNotIn("WhatsApp", cleaned)
 
     def test_empty_summary_is_omitted(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")

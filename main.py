@@ -984,7 +984,6 @@ def direct_translation_notice(health: ReportHealth) -> str:
     stages = "、".join(LLM_STAGE_NAMES.get(stage, stage) for stage in health.llm_failures)
     return (
         f"本期为直接翻译版。模型的{stages or '加工'}未完成，要点由正文归纳。"
-        "请项目维护人查看本次 Actions 的 Summary。"
     )
 
 
@@ -2168,9 +2167,37 @@ CHROME_TEXT_RE = re.compile(
     r"\bminutes read\b|\bissued on\b|\blink gallery\b|\bfeatured image\b|\bview fullscreen\b|"
     r"\bclick to expand\b|\bimage credit\b|\bcourtesy of\b|\bpictured\b|\bcaption\b|"
     r"\bsubscribe\b|\bnewsletter\b|\badd .+ to your\b|\byou (?:might|may) also like\b|"
-    r"\bis a (?:reporter|journalist|writer|editor)\b)"
+    r"\bis a (?:reporter|journalist|writer|editor)\b|"
+    r"\bwhatsapp\b|\bfacebook\b|\btwitter\b|\bbluesky\b|\blinkedin\b|\bcopy link\b|"
+    r"\bhours? ago\b|\bminutes? ago\b|\bvideo player\b|\bcover image\b|\bretry\b)"
 )
-CHROME_ZH_MARKERS = ("摄影", "图片来源", "盖蒂图片", "链接图库", "特色图片", "收藏夹", "分钟阅读", "查看全屏", "首选来源")
+CHROME_ZH_MARKERS = (
+    "摄影", "图片来源", "盖蒂图片", "链接图库", "特色图片", "收藏夹", "分钟阅读", "查看全屏", "首选来源",
+    "请参阅", "热门话题", "小时前", "分钟前", "请重试", "封面图片", "视频内容", "复制链接",
+    "上分享", "展开社交", "WhatsApp", "在 Google 中添加",
+)
+HEAD_SECTION_CORE = (
+    "album", "single", "song", "track", "ep", "mixtape", "tour", "chart", "label",
+    "release", "debut", "concert", "billboard", "new music", "out now",
+)
+
+
+def strip_page_chrome(text: str) -> str:
+    """Drop share bars, video-player labels, timestamps and bylines before translation."""
+    cleaned = text or ""
+    cleaned = re.split(
+        r"(?i)\b(?:related stories|you might also like|share on|on social media|copy link)\b",
+        cleaned,
+    )[0]
+    cleaned = re.sub(
+        r"(?i)\b(?:on whatsapp|on facebook|on twitter|on bluesky|on linkedin|via whatsapp)\b",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\b\d+\s*(?:hours?|minutes?)\s+ago\b", " ", cleaned)
+    cleaned = re.sub(r"(?i)(?:please retry|cover image|video content|video player|©[^.]{0,40})", " ", cleaned)
+    cleaned = re.sub(r"(?:请参阅|热门话题|请重试封面图片|视频内容视频|复制链接|在 WhatsApp 上分享|在 Facebook 上分享|在 Twitter 上分享)", " ", cleaned)
+    return normalize_whitespace(cleaned)
 
 
 def is_article_chrome(text: str) -> bool:
@@ -2219,8 +2246,8 @@ def extract_article_paragraphs(raw_html: str, title: str = "") -> list[str]:
         scanned += 1
         if scanned > 40:
             break
-        text = scrub_boilerplate(normalize_whitespace(clean_html(part)))
-        text = re.sub(r"(?i)^(?:share|explore)\s+", "", text)
+        text = strip_page_chrome(scrub_boilerplate(normalize_whitespace(clean_html(part))))
+        text = re.sub(r"(?i)^(?:share|explore|see also|read)\s+", "", text)
         text = re.sub(
             r"(?i)\b(?:music|news)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\s+by\s+[A-Z][\w.'-]*(?:\s+[A-Z][\w.'-]+)?",
             " ",
@@ -2679,6 +2706,8 @@ def key_line_problems(text: str, dek: str = "") -> str:
     if any(marker in text for marker in ("相关故事", "查看这篇文章", "查看此帖子", "你可能也喜欢", "感谢上帝", "序言", " by ", "出色的读者")):
         return "句子残缺"
     if re.search(r"由\s*[A-Za-z]{2,}\s*于", text):
+        return "句子残缺"
+    if re.match(r"^(?:他的|她的|他们的|然而|作为|公告中|请参阅|热门话题|出版商称)", text):
         return "句子残缺"
     return ""
 
@@ -3984,6 +4013,8 @@ def filter_items_for_source(
             continue
 
         hours = source.freshness_hours if window_hours is None else window_hours
+        if source.section == "politics" and window_hours is None:
+            hours = max(hours, 72)
         if not is_item_in_report_window(
             item["published_at"], report_dt, hours=hours,
         ):
@@ -3993,6 +4024,8 @@ def filter_items_for_source(
         if age_days > max(source.max_age_days, hours / 24):
             continue
 
+        if source.section in {"head_releases", "music_news"} and not contains_any(full_text, HEAD_SECTION_CORE):
+            continue
         if source.section == "head_releases" and not contains_any(full_text, HEAD_RELEASE_INCLUDE):
             if not source.key.endswith("_head_release"):
                 continue
@@ -4104,7 +4137,10 @@ def fetch_section_items(
             feed_items = parse_feed_items(feed_text)
             raw_items = [audit_feed_item(source, item, report_dt) for item in feed_items]
             items = filter_items_for_source(source, feed_items, report_dt)
-            wider = filter_items_for_source(source, feed_items, report_dt, window_hours=96, item_limit=8)
+            reserve_hours = 168 if source.section == "politics" else 96
+            wider = filter_items_for_source(
+                source, feed_items, report_dt, window_hours=reserve_hours, item_limit=8,
+            )
             chosen = {item.link for item in items}
             extra = [item for item in wider if item.link not in chosen]
             return source.section, items, extra, raw_items, None
@@ -5084,8 +5120,8 @@ def resolve_report_datetime(args: argparse.Namespace) -> datetime:
     else:
         now = current_datetime(tz)
         report_date = now.date()
-        # A cron slot that starts after midnight but before 09:20 Beijing is the
-        # previous morning's delayed run. Do not consume today's send.
+        # A delayed morning slot that starts after midnight, but before 09:20
+        # Beijing, still belongs to the previous morning. Do not consume today.
         if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
             cutoff = now.replace(
                 hour=DEFAULT_REPORT_HOUR, minute=DEFAULT_REPORT_MINUTE, second=0, microsecond=0,
@@ -5180,7 +5216,7 @@ def ensure_section_floors(
         if len(sections[section]) < 3:
             reason = (
                 f"{SECTION_TITLES[section]} 只有 {len(sections[section])} 条："
-                "放到 96 小时后仍没有更多未发送、且能写成中文要点的报道"
+                "放到 7 天内仍没有更多未发送、且能写成中文要点的报道"
             )
             diagnostics.append(reason)
             health.notes.append(reason)
@@ -5279,7 +5315,6 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
             health.translation_failures = dropped
         elif dropped:
             health.notes.append(f"已剔除 {len(dropped)} 条基础翻译失败的新闻，其余条目继续发送")
-            notice += f" 另有 {len(dropped)} 条因翻译失败未收录。"
     for section, section_items in list(sections.items()):
         sections[section] = [item for item in section_items if concise_item_summary(item)]
     overflow = {section: list(items) for section, items in sections.items()}
