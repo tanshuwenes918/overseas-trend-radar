@@ -260,17 +260,19 @@ class TranslationCleanupTests(unittest.TestCase):
 
 
 class CardFormatTests(unittest.TestCase):
-    def test_news_line_is_one_sentence_with_source_link(self):
+    def test_news_item_is_headline_detail_and_linked_source(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
-        entry.cn_title = "艺人宣布新专辑"
-        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        entry.cn_title = "艺人｜宣布六月新专辑"
+        entry.cn_summary = "新专辑共十二首歌，发行日会影响当周歌单和首页推荐位。"
         lines = report.section_item_lines(entry, "standard")
-        self.assertEqual(len(lines), 1)
-        rendered = lines[0]
-        self.assertNotIn("**", rendered)
-        self.assertIn("十二首歌", rendered)
-        self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
-        self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 80)
+        self.assertEqual(lines[0], "• 艺人｜宣布六月新专辑")
+        self.assertIn("十二首", lines[1])
+        self.assertNotIn("宣布六月新专辑", lines[1])
+        self.assertEqual(lines[2], "来源：[Billboard](https://example.invalid/news)")
+        rendered = report.render_news_items([entry])
+        self.assertIn("**• 艺人｜宣布六月新专辑**", rendered)
+        self.assertNotIn("原文", rendered)
+        self.assertNotIn("查看详情", rendered)
 
     def test_share_bar_and_mid_sentence_openings_are_rejected(self):
         self.assertTrue(report.key_line_problems("请重试封面图片后，普京仍在峰会上否认俄罗斯入侵乌克兰的说法"))
@@ -288,7 +290,8 @@ class CardFormatTests(unittest.TestCase):
 
     def test_classic_card_is_valid_for_the_custom_bot(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
-        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        entry.cn_title = "艺人｜宣布六月新专辑"
+        entry.cn_summary = "新专辑共十二首歌，发行日会影响当周歌单和首页推荐位。"
         blank = item("No summary", "https://example.invalid/blank", "head_releases", "billboard", "Billboard")
         sections = report.empty_report_sections()
         sections["head_releases"] = [blank, entry]
@@ -306,16 +309,16 @@ class CardFormatTests(unittest.TestCase):
         self.assertEqual(card["header"]["template"], "blue")
         self.assertEqual(card["header"]["title"]["content"], "海外舆情日报 · 2026-12-14")
         elements = card["elements"]
-        self.assertTrue(any(element.get("tag") == "hr" for element in elements))
-        self.assertEqual(elements[-1]["tag"], "note")
-        self.assertIn("直接翻译版", elements[-1]["elements"][0]["content"])
+        self.assertTrue(all(element.get("tag") != "note" for element in elements))
         markdown = "\n".join(
             (element.get("text") or {}).get("content", "")
             for element in elements if element.get("tag") == "div"
         )
         self.assertIn("🎵 头部发行", markdown)
         self.assertNotIn("运营建议", markdown)
-        self.assertIn("[原文](https://example.invalid/news)", markdown)
+        self.assertNotIn("同一事件不跨栏目", markdown)
+        self.assertIn("来源：[Billboard](https://example.invalid/news)", markdown)
+        self.assertNotIn("原文", markdown)
         self.assertNotIn("example.invalid/blank", markdown)
         self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 30000)
         simplified = report.simplified_card_payload(payload)
