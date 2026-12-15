@@ -77,8 +77,8 @@ SECTION_HEADINGS = {
     "ops_suggestions": "💡 运营建议",
 }
 
-KEY_LINE_MIN_CJK = 30
-KEY_LINE_MAX_CJK = 60
+KEY_LINE_MIN_CJK = 20
+KEY_LINE_MAX_CJK = 80
 FEISHU_CARD_BYTE_LIMIT = 28000
 
 
@@ -977,14 +977,13 @@ def validate_feishu_response(response: Any) -> None:
 LLM_STAGE_NAMES = {
     "item_enrichment": "新闻摘要加工",
     "editorial_selection": "新闻精选",
-    "action_plan": "运营建议",
 }
 
 
 def direct_translation_notice(health: ReportHealth) -> str:
     stages = "、".join(LLM_STAGE_NAMES.get(stage, stage) for stage in health.llm_failures)
     return (
-        f"本期为直接翻译版。模型的{stages or '加工'}未完成，要点由正文归纳，未生成运营建议。"
+        f"本期为直接翻译版。模型的{stages or '加工'}未完成，要点由正文归纳。"
         "请项目维护人查看本次 Actions 的 Summary。"
     )
 
@@ -2646,7 +2645,7 @@ def cjk_len(text: str) -> int:
 
 
 def fit_key_line(text: str) -> str:
-    """One factual line, about 30–60 Chinese characters, without a trailing period."""
+    """One factual line, about 20–80 Chinese characters, without a trailing period."""
     cleaned = polish_chinese_text(text or "", headline=True).strip("。！？")
     if cjk_len(cleaned) < KEY_LINE_MIN_CJK:
         return ""
@@ -3008,19 +3007,16 @@ def validated_enrichment(
             continue
         seen.add(item_id)
         title, summary = entry.get("cn_title"), entry.get("summary_zh")
-        if not isinstance(title, str) or not has_cjk(title):
-            issues[item_id] = "缺少有效中文标题"
-            continue
         if not isinstance(summary, str) or not has_cjk(summary):
             issues[item_id] = "缺少有效中文摘要"
             continue
-        title = polish_chinese_text(title, headline=True)
+        if not isinstance(title, str):
+            title = ""
+        title = polish_chinese_text(title, headline=True) if isinstance(title, str) else ""
         summary = fit_key_line(summary)
-        title_problem = chinese_text_problems(title, min_cjk=6)
         summary_problem = key_line_problems(summary, dek_by_id.get(item_id, ""))
-        if title_problem:
-            issues[item_id] = "标题不合格：" + title_problem
-            continue
+        if not has_cjk(title):
+            title = summary
         if summary_problem:
             issues[item_id] = "摘要不合格：" + summary_problem
             continue
@@ -3033,7 +3029,7 @@ ITEM_ENRICHMENT_PROMPT = (
     "你是中文新闻编辑。只根据 article_body 改写，不补充正文里没有的事实。"
     "rss_description 是导语或副标题，禁止复述，也禁止近义改写。输出简体中文 JSON。"
     "必须为每个输入 ID 返回且仅返回一条，保留原始 ID，不得遗漏、重复或改号。"
-    "summary_zh 是卡片上唯一展示的一句话，30 到 60 个汉字：谁、做了什么、关键数字，"
+    "summary_zh 是卡片上唯一展示的一句话，20 到 80 个汉字：谁、做了什么、关键数字，"
     "以及这件事和音乐发行、内容传播、版权或创作者运营的关系。"
     "cn_title 写这句要点的短标签，不单独展示。"
     "不要标题党，不要省略号，不要抒情，不要故事腔，不要比喻，不要写「值得关注」「引发热议」「可借势」。"
@@ -3091,7 +3087,7 @@ def enrich_items_with_llm(
                 {
                     "id": "item_1",
                     "cn_title": "短标签",
-                    "summary_zh": "30到60个汉字的一句要点",
+                    "summary_zh": "20到80个汉字的一句要点",
                 }
             ]
         },
@@ -3133,16 +3129,24 @@ def enrich_items_with_llm(
         by_id[item_id].cn_title = title
         by_id[item_id].cn_summary = summary
     if len(completed) < len(by_id):
-        dropped_ids = [item_id for item_id in by_id if item_id not in completed]
+        restored = 0
+        for item_id, item in by_id.items():
+            if item_id in completed:
+                continue
+            if key_line_problems(item.cn_summary):
+                item.cn_summary = ""
+                item.translation_verified = False
+                continue
+            restored += 1
+        dropped_ids = [item_id for item_id, item in by_id.items() if item_id not in completed and not item.cn_summary]
         warning = (
-            f"保留 {len(completed)}/{len(by_id)} 条已完成 AI 加工的新闻，"
-            f"剔除未完成条目 {','.join(dropped_ids)}；{reason}"
+            f"保留 {len(completed)}/{len(by_id)} 条模型摘要，"
+            f"另有 {restored} 条改用正文翻译"
+            + (f"，仍无摘要 {','.join(dropped_ids)}" if dropped_ids else "")
+            + f"；{reason}"
         )
         health.llm_warnings["item_enrichment"] = warning
         diagnostics.append(f"LLM item_enrichment：{warning}")
-        keep_objects = {id(by_id[item_id]) for item_id in completed}
-        for section in sections:
-            sections[section] = [item for item in sections[section] if id(item) in keep_objects]
     else:
         diagnostics.append(f"LLM item_enrichment：内容校验通过 {len(completed)}/{len(by_id)} 条")
 
@@ -3443,7 +3447,7 @@ def editorial_select_sections(
         "国际政坛不要整栏都是美国政治；有其他地区的候选时，至少保留不同地区。"
         "头部发行优先新歌、专辑、巡演和拉美、欧洲音乐市场的发行。"
         "普通明星八卦不要选，除非它已经在短视频平台扩散，或直接影响发行、版权、平台规则。"
-        "summary_zh 保持一句要点，30 到 60 个汉字，不要改回导语，也不要扩成多句。"
+        "summary_zh 保持一句要点，20 到 80 个汉字，不要改回导语，也不要扩成多句。"
         "cn_title 只是短标签。不要抒情，不要空话。总条数最多 36 条；候选不足时栏目可以少选。"
     )
     payload = {
@@ -3455,7 +3459,7 @@ def editorial_select_sections(
                     "id": "item_1",
                     "section": "head_releases",
                     "cn_title": "短标题",
-                    "summary_zh": "30到60个汉字的一句要点",
+                    "summary_zh": "20到80个汉字的一句要点",
                 }
             ]
         },
@@ -3916,7 +3920,12 @@ def score_item(source: FeedSource, item: dict[str, Any], report_dt: datetime) ->
 
 
 def filter_items_for_source(
-    source: FeedSource, feed_items: list[dict[str, Any]], report_dt: datetime
+    source: FeedSource,
+    feed_items: list[dict[str, Any]],
+    report_dt: datetime,
+    *,
+    window_hours: int | None = None,
+    item_limit: int | None = None,
 ) -> list[NewsItem]:
     selected: list[NewsItem] = []
     for item in feed_items:
@@ -3974,13 +3983,14 @@ def filter_items_for_source(
         ):
             continue
 
+        hours = source.freshness_hours if window_hours is None else window_hours
         if not is_item_in_report_window(
-            item["published_at"], report_dt, hours=source.freshness_hours,
+            item["published_at"], report_dt, hours=hours,
         ):
             continue
 
         age_days = item_age_in_days(item["published_at"], report_dt)
-        if age_days > max(source.max_age_days, source.freshness_hours / 24):
+        if age_days > max(source.max_age_days, hours / 24):
             continue
 
         if source.section == "head_releases" and not contains_any(full_text, HEAD_RELEASE_INCLUDE):
@@ -4028,7 +4038,7 @@ def filter_items_for_source(
             continue
         seen.add(dedupe_key)
         unique.append(item)
-        if len(unique) >= source.max_items:
+        if len(unique) >= (source.max_items if item_limit is None else item_limit):
             break
     return unique
 
@@ -4086,13 +4096,18 @@ def fetch_section_items(
         audit.setdefault("scored_candidates", [])
         audit.setdefault("final_selected", [])
 
-    def process_source(source: FeedSource) -> tuple[str, list[NewsItem], list[dict[str, Any]], str | None]:
+    reserve: dict[str, list[NewsItem]] = {section: [] for section in sections}
+
+    def process_source(source: FeedSource) -> tuple[str, list[NewsItem], list[NewsItem], list[dict[str, Any]], str | None]:
         try:
             feed_text = fetch_text(source.url)
             feed_items = parse_feed_items(feed_text)
             raw_items = [audit_feed_item(source, item, report_dt) for item in feed_items]
             items = filter_items_for_source(source, feed_items, report_dt)
-            return source.section, items, raw_items, None
+            wider = filter_items_for_source(source, feed_items, report_dt, window_hours=96, item_limit=8)
+            chosen = {item.link for item in items}
+            extra = [item for item in wider if item.link not in chosen]
+            return source.section, items, extra, raw_items, None
         except (
             urllib.error.URLError,
             subprocess.CalledProcessError,
@@ -4101,12 +4116,13 @@ def fetch_section_items(
             TimeoutError,
             ValueError,
         ) as exc:
-            return source.section, [], [], f"{source.name} 抓取失败: {exc}"
+            return source.section, [], [], [], f"{source.name} 抓取失败: {exc}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         futures = [executor.submit(process_source, source) for source in FEED_SOURCES]
         for future in concurrent.futures.as_completed(futures):
-            section, items, raw_items, error = future.result()
+            section, items, extra, raw_items, error = future.result()
+            reserve[section].extend(extra)
             if audit is not None:
                 audit["raw_candidates"].extend(raw_items)
                 audit["filtered_candidates"].extend(audit_news_item(item) for item in items)
@@ -4135,6 +4151,8 @@ def fetch_section_items(
         if audit is not None:
             audit["scored_candidates"].extend(audit_news_item(item) for item in deduped)
             audit["final_selected"].extend(audit_news_item(item) for item in sections[section])
+    if audit is not None:
+        audit["backfill_pool"] = reserve
     return sections
 
 
@@ -4764,9 +4782,6 @@ def section_markdown_blocks(
         if not lines:
             continue
         blocks.append((SECTION_HEADINGS[section], "\n".join(lines)))
-    op_lines = action_plan_to_markdown_lines(action_plan or {})
-    if op_lines:
-        blocks.append((SECTION_HEADINGS["ops_suggestions"], "\n".join(op_lines)))
     return blocks
 
 
@@ -5092,6 +5107,85 @@ def archive_report(report_date: date, markdown: str) -> Path:
     return path
 
 
+NEWS_SECTIONS = (
+    "head_releases",
+    "music_ai_industry",
+    "social_trends",
+    "culture_art",
+    "politics",
+)
+
+
+def ensure_section_floors(
+    sections: dict[str, list[NewsItem]],
+    overflow: dict[str, list[NewsItem]],
+    pool: dict[str, list[NewsItem]],
+    state: dict[str, Any],
+    report_dt: datetime,
+    diagnostics: list[str],
+    health: ReportHealth,
+) -> None:
+    """Bring each news section toward 3 items using unsent older stories."""
+    covered = covered_story_index(state, report_dt.date())
+    for section in NEWS_SECTIONS:
+        current = list(sections.get(section) or [])
+        if len(current) >= 3:
+            sections[section] = current[:6]
+            continue
+        candidates = list(overflow.get(section) or [])
+        candidates.extend(pool.get(section) or [])
+        if section == "head_releases":
+            candidates.extend(overflow.get("music_news") or [])
+            candidates.extend(pool.get("music_news") or [])
+        seen_links = {item.link for item in current}
+        unique: list[NewsItem] = []
+        for item in candidates:
+            if item.link in seen_links:
+                continue
+            seen_links.add(item.link)
+            unique.append(item)
+
+        def sort_key(item: NewsItem) -> tuple[int, float]:
+            age_hours = item_age_in_days(item.published_at, report_dt) * 24
+            # In-window leftovers first, then up to 72h, then up to 96h.
+            band = 0 if age_hours <= 48 else 1 if age_hours <= 72 else 2
+            return (band, -item.score)
+
+        unique.sort(key=sort_key)
+        chosen: list[NewsItem] = []
+        for item in unique:
+            if len(current) + len(chosen) >= 3:
+                break
+            if story_keys(item) & covered:
+                continue
+            if any(same_story(item, previous) for previous in current + chosen):
+                continue
+            chosen.append(item)
+        usable: list[NewsItem] = []
+        pending = [item for item in chosen if not concise_item_summary(item)]
+        ready = [item for item in chosen if concise_item_summary(item)]
+        if pending:
+            bundle = {section: pending}
+            enrich_article_excerpts(bundle, state, diagnostics)
+            enrich_cn_summaries(bundle, state, diagnostics)
+        for item in ready + pending:
+            if concise_item_summary(item):
+                usable.append(item)
+        if usable:
+            current.extend(usable)
+            diagnostics.append(
+                f"{SECTION_TITLES[section]} 不足 3 条，从更早且未发送的报道补入 {len(usable)} 条"
+            )
+        sections[section] = current[:6]
+        if len(sections[section]) < 3:
+            reason = (
+                f"{SECTION_TITLES[section]} 只有 {len(sections[section])} 条："
+                "放到 96 小时后仍没有更多未发送、且能写成中文要点的报道"
+            )
+            diagnostics.append(reason)
+            health.notes.append(reason)
+
+
 def drop_unverified_translations(sections: dict[str, list[NewsItem]]) -> list[dict[str, str]]:
     dropped: list[dict[str, str]] = []
     for section, items in list(sections.items()):
@@ -5150,7 +5244,6 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     write_run_status(health, diagnostics)
     enrich_items_with_llm(sections, state, diagnostics, health)
     price_alerts = fetch_price_alerts(report_dt, state, diagnostics)
-    action_plan: dict[str, list[str]] = {}
     if not health.llm_failures:
         # Keep validated AI news even if the later selection request fails or
         # partially mutates its working copy before failing validation.
@@ -5160,16 +5253,11 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
         else:
             sections = enforce_report_limits(sections)
             audit.pop("llm_selected", None)
-    if "item_enrichment" not in health.llm_failures:
-        action_plan = generate_action_plan(report_dt.date(), sections, holidays, price_alerts, state, diagnostics, health)
-        if "action_plan" in health.llm_failures:
-            action_plan = {}
 
     notice = ""
     if "item_enrichment" in health.llm_failures:
         health.mode = "direct_translation"
         sections = direct_sections
-        action_plan = {}
         audit.pop("llm_selected", None)
         notice = direct_translation_notice(health)
     elif health.llm_failures:
@@ -5194,7 +5282,11 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
             notice += f" 另有 {len(dropped)} 条因翻译失败未收录。"
     for section, section_items in list(sections.items()):
         sections[section] = [item for item in section_items if concise_item_summary(item)]
+    overflow = {section: list(items) for section, items in sections.items()}
     sections = enforce_report_limits(sections, max_items=max(0, MAX_REPORT_ITEMS - supplementary_count))
+    ensure_section_floors(
+        sections, overflow, audit.get("backfill_pool") or {}, state, report_dt, diagnostics, health,
+    )
 
     audit["final_selected"] = [
         audit_news_item(item)
@@ -5247,9 +5339,9 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     preview = build_console_preview(
         report_dt=report_dt, sections=sections, holidays=holidays,
         price_alerts=price_alerts, diagnostics=diagnostics if args.debug else [],
-        action_plan=action_plan, notice=notice,
+        notice=notice,
     )
-    payload = build_card_payload(report_dt, sections, holidays, price_alerts, action_plan=action_plan, notice=notice)
+    payload = build_card_payload(report_dt, sections, holidays, price_alerts, notice=notice)
     (DATA_DIR / "last_report.md").write_text(preview, encoding="utf-8")
     (DATA_DIR / "last_card.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(preview)

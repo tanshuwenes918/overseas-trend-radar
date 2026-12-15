@@ -262,7 +262,7 @@ class CardFormatTests(unittest.TestCase):
         self.assertNotIn("**", rendered)
         self.assertIn("十二首歌", rendered)
         self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
-        self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 60)
+        self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 80)
 
     def test_empty_summary_is_omitted(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
@@ -280,7 +280,6 @@ class CardFormatTests(unittest.TestCase):
             sections,
             {"today": [], "week": [], "advance": []},
             [],
-            action_plan={"app_actions": ["为这张新专辑准备首页推荐位和推送文案。"], "social_actions": [], "localization_actions": [], "watchouts": []},
             notice="本期为直接翻译版。",
         )
         self.assertEqual(report.card_structure_errors(payload), [])
@@ -298,7 +297,7 @@ class CardFormatTests(unittest.TestCase):
             for element in elements if element.get("tag") == "div"
         )
         self.assertIn("🎵 头部发行", markdown)
-        self.assertIn("💡 运营建议", markdown)
+        self.assertNotIn("运营建议", markdown)
         self.assertIn("[原文](https://example.invalid/news)", markdown)
         self.assertNotIn("example.invalid/blank", markdown)
         self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 30000)

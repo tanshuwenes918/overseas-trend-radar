@@ -268,11 +268,11 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(status['mode'], 'normal')
         self.assertEqual(status['delivery'], 'sent')
-        self.assertEqual(len(self.model_calls), 3)
+        self.assertEqual(len(self.model_calls), 2)
         self.assertTrue(all(url.endswith('/responses') for url, _ in self.model_calls))
         self.assertTrue(all('input' in payload and 'messages' not in payload for _, payload in self.model_calls))
         self.assertIn('模型精选标题', json.dumps(self.sent[0], ensure_ascii=False))
-        self.assertIn('💡 运营建议', json.dumps(self.sent[0], ensure_ascii=False))
+        self.assertNotIn('运营建议', json.dumps(self.sent[0], ensure_ascii=False))
 
     def test_enrichment_transport_failure_sends_verified_direct_translation(self):
         self.failing_stage = 'item_enrichment'
@@ -297,23 +297,17 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('模型加工摘要', message)
         self.assertNotIn('直接翻译版', message)
         self.assertNotIn('直接翻译标题', message)
-        self.assertIn('💡 运营建议', message)
-        self.assertEqual(len(self.model_calls), 3)
+        self.assertNotIn('运营建议', message)
+        self.assertEqual(len(self.model_calls), 2)
 
-    def test_action_failure_preserves_selected_ai_news_without_suggestions(self):
-        self.failing_stage = 'action_plan'
+    def test_sent_card_has_no_ops_section(self):
         code, status = self.run_report('--send')
         self.assertEqual(code, 0)
-        self.assertEqual(status['mode'], 'ai_partial')
-        self.assertIn('HTTP 401', status['llm_failures']['action_plan'])
-        message = json.dumps(self.sent[0], ensure_ascii=False)
-        self.assertIn('模型精选标题', message)
-        self.assertNotIn('直接翻译版', message)
-        self.assertNotIn('直接翻译标题', message)
-        self.assertNotIn('💡 运营建议', message)
+        self.assertEqual(status['mode'], 'normal')
+        self.assertNotIn('运营建议', json.dumps(self.sent[0], ensure_ascii=False))
 
     def test_malformed_llm_outputs_cannot_be_reported_as_normal(self):
-        for stage in ('item_enrichment', 'editorial_selection', 'action_plan'):
+        for stage in ('item_enrichment', 'editorial_selection'):
             with self.subTest(stage=stage):
                 self.malformed_stage = stage
                 code, status = self.run_report('--dry-run')
@@ -346,7 +340,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_downstream_failure_does_not_require_unused_basic_translations(self):
         self.translation_ok = False
-        for stage in ('editorial_selection', 'action_plan'):
+        for stage in ('editorial_selection',):
             with self.subTest(stage=stage):
                 self.failing_stage = stage
                 code, status = self.run_report('--send')
@@ -371,7 +365,7 @@ class PipelineTests(unittest.TestCase):
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertIn('模型加工摘要', message)
         self.assertNotIn('无效精选污染', message)
-        self.assertIn('💡 运营建议', message)
+        self.assertNotIn('运营建议', message)
 
     def test_one_unrepaired_item_keeps_29_ai_items_and_excludes_missing_candidate(self):
         original_items = []
@@ -396,21 +390,19 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(status['llm_failures'])
         self.assertTrue(status['llm_warnings'])
         selected = json.loads((self.data / 'final_selected.json').read_text())
-        self.assertEqual(len(selected), 29)
-        self.assertNotIn(missing_item.link, [item['link'] for item in selected])
+        self.assertEqual(len(selected), 30)
+        self.assertIn(missing_item.link, [item['link'] for item in selected])
         payloads = [json.loads(payload.get('messages', payload.get('input'))[-1]['content'])
                     for _, payload in self.model_calls]
         enrichment = [payload for payload in payloads if 'goal' in payload]
         self.assertEqual(len(enrichment), 2)
         self.assertEqual([item['id'] for item in enrichment[1]['items']], ['item_21'])
         editorial = next(payload for payload in payloads if 'section_limits' in payload)
-        self.assertEqual(len(editorial['items']), 29)
-        self.assertNotIn(missing_item.link, [item['link'] for item in editorial['items']])
-        self.assertTrue(all('模型加工摘要' in item['summary'] for item in editorial['items']))
+        self.assertEqual(len(editorial['items']), 30)
+        self.assertIn(missing_item.link, [item['link'] for item in editorial['items']])
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertNotIn('直接翻译版', message)
-        self.assertNotIn('直接翻译标题', message)
-        self.assertIn('💡 运营建议', message)
+        self.assertNotIn('运营建议', message)
 
     def test_business_rejection_does_not_record_delivery_and_can_be_retried(self):
         self.receipt = {'code': 19024}
