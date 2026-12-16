@@ -268,11 +268,11 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(status['mode'], 'normal')
         self.assertEqual(status['delivery'], 'sent')
-        self.assertEqual(len(self.model_calls), 3)
+        self.assertEqual(len(self.model_calls), 2)
         self.assertTrue(all(url.endswith('/responses') for url, _ in self.model_calls))
         self.assertTrue(all('input' in payload and 'messages' not in payload for _, payload in self.model_calls))
         self.assertIn('模型精选标题', json.dumps(self.sent[0], ensure_ascii=False))
-        self.assertIn('💡 运营建议', json.dumps(self.sent[0], ensure_ascii=False))
+        self.assertNotIn('运营建议', json.dumps(self.sent[0], ensure_ascii=False))
 
     def test_enrichment_transport_failure_sends_verified_direct_translation(self):
         self.failing_stage = 'item_enrichment'
@@ -281,7 +281,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(status['mode'], 'direct_translation')
         self.assertIn('HTTP 401', status['llm_failures']['item_enrichment'])
         message = json.dumps(self.sent[0], ensure_ascii=False)
-        self.assertIn('直接翻译版', message)
+        self.assertEqual(status['mode'], 'direct_translation')
+        self.assertNotIn('直接翻译版', message)
+        self.assertNotIn('请项目维护人', message)
         self.assertIn('直接翻译标题', message)
         self.assertNotIn('模型加工标题', message)
         self.assertNotIn('💡 运营建议', message)
@@ -297,23 +299,17 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('模型加工摘要', message)
         self.assertNotIn('直接翻译版', message)
         self.assertNotIn('直接翻译标题', message)
-        self.assertIn('💡 运营建议', message)
-        self.assertEqual(len(self.model_calls), 3)
+        self.assertNotIn('运营建议', message)
+        self.assertEqual(len(self.model_calls), 2)
 
-    def test_action_failure_preserves_selected_ai_news_without_suggestions(self):
-        self.failing_stage = 'action_plan'
+    def test_sent_card_has_no_ops_section(self):
         code, status = self.run_report('--send')
         self.assertEqual(code, 0)
-        self.assertEqual(status['mode'], 'ai_partial')
-        self.assertIn('HTTP 401', status['llm_failures']['action_plan'])
-        message = json.dumps(self.sent[0], ensure_ascii=False)
-        self.assertIn('模型精选标题', message)
-        self.assertNotIn('直接翻译版', message)
-        self.assertNotIn('直接翻译标题', message)
-        self.assertNotIn('💡 运营建议', message)
+        self.assertEqual(status['mode'], 'normal')
+        self.assertNotIn('运营建议', json.dumps(self.sent[0], ensure_ascii=False))
 
     def test_malformed_llm_outputs_cannot_be_reported_as_normal(self):
-        for stage in ('item_enrichment', 'editorial_selection', 'action_plan'):
+        for stage in ('item_enrichment', 'editorial_selection'):
             with self.subTest(stage=stage):
                 self.malformed_stage = stage
                 code, status = self.run_report('--dry-run')
@@ -329,12 +325,10 @@ class PipelineTests(unittest.TestCase):
         code, status = self.run_report('--send')
         self.assertEqual(code, 5)
         self.assertEqual(status['mode'], 'failed')
-        self.assertEqual(status['delivery'], 'failure_notice_sent')
+        self.assertEqual(status['delivery'], 'not_attempted')
         self.assertTrue(status['translation_failures'])
-        self.assertEqual(len(self.sent), 1)
-        self.assertEqual(self.sent[0]['msg_type'], 'text')
-        self.assertIn('HTTP 401', self.sent[0]['content']['text'])
-        self.assertIn('请求超时', self.sent[0]['content']['text'])
+        self.assertEqual(self.sent, [])
+        self.assertNotIn('failure_notice_sent', status['delivery'])
         self.assertNotIn('last_sent_date', self.saved_state().get('delivery', {}))
         self.assertFalse((self.data / 'last_report.md').exists())
 
@@ -346,7 +340,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_downstream_failure_does_not_require_unused_basic_translations(self):
         self.translation_ok = False
-        for stage in ('editorial_selection', 'action_plan'):
+        for stage in ('editorial_selection',):
             with self.subTest(stage=stage):
                 self.failing_stage = stage
                 code, status = self.run_report('--send')
@@ -371,7 +365,7 @@ class PipelineTests(unittest.TestCase):
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertIn('模型加工摘要', message)
         self.assertNotIn('无效精选污染', message)
-        self.assertIn('💡 运营建议', message)
+        self.assertNotIn('运营建议', message)
 
     def test_one_unrepaired_item_keeps_29_ai_items_and_excludes_missing_candidate(self):
         original_items = []
@@ -396,21 +390,19 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(status['llm_failures'])
         self.assertTrue(status['llm_warnings'])
         selected = json.loads((self.data / 'final_selected.json').read_text())
-        self.assertEqual(len(selected), 29)
-        self.assertNotIn(missing_item.link, [item['link'] for item in selected])
+        self.assertEqual(len(selected), 30)
+        self.assertIn(missing_item.link, [item['link'] for item in selected])
         payloads = [json.loads(payload.get('messages', payload.get('input'))[-1]['content'])
                     for _, payload in self.model_calls]
         enrichment = [payload for payload in payloads if 'goal' in payload]
         self.assertEqual(len(enrichment), 2)
         self.assertEqual([item['id'] for item in enrichment[1]['items']], ['item_21'])
         editorial = next(payload for payload in payloads if 'section_limits' in payload)
-        self.assertEqual(len(editorial['items']), 29)
-        self.assertNotIn(missing_item.link, [item['link'] for item in editorial['items']])
-        self.assertTrue(all('模型加工摘要' in item['summary'] for item in editorial['items']))
+        self.assertEqual(len(editorial['items']), 30)
+        self.assertIn(missing_item.link, [item['link'] for item in editorial['items']])
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertNotIn('直接翻译版', message)
-        self.assertNotIn('直接翻译标题', message)
-        self.assertIn('💡 运营建议', message)
+        self.assertNotIn('运营建议', message)
 
     def test_business_rejection_does_not_record_delivery_and_can_be_retried(self):
         self.receipt = {'code': 19024}
@@ -456,6 +448,23 @@ class PipelineTests(unittest.TestCase):
 
     def test_confirmed_duplicate_skips_before_fetching(self):
         (self.data / 'state.json').write_text(json.dumps({'delivery': {'last_sent_date': '2026-10-28'}}))
+        with patch.object(report, 'fetch_section_items') as fetch:
+            code, status = self.run_report('--send', '--skip-if-already-sent')
+        self.assertEqual(code, 0)
+        self.assertEqual(status['delivery'], 'already_sent')
+        fetch.assert_not_called()
+        self.assertEqual(self.sent, [])
+
+    def test_archive_file_skips_later_send_without_skipping_a_missing_day(self):
+        missing_code, missing_status = self.run_report('--send', '--skip-if-already-sent')
+        self.assertEqual(missing_code, 0)
+        self.assertEqual(missing_status['delivery'], 'sent')
+        self.assertEqual(len(self.sent), 1)
+        self.sent.clear()
+        path = self.data / 'archive' / '2026' / '10' / '2026-10-28.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('海外舆情日报 · 2026-10-28\n', encoding='utf-8')
+        (self.data / 'state.json').write_text('{}')
         with patch.object(report, 'fetch_section_items') as fetch:
             code, status = self.run_report('--send', '--skip-if-already-sent')
         self.assertEqual(code, 0)
@@ -520,11 +529,12 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(status['mode'], 'direct_translation')
         message = json.dumps(self.sent[0], ensure_ascii=False)
         self.assertIn('直接翻译标题', message)
-        self.assertIn('[原文](https://example.invalid/news)', message)
+        self.assertIn('来源：[Test Music](https://example.invalid/news)', message)
+        self.assertNotIn('原文', message)
         self.assertNotIn('example.invalid/politics', message)
         archive = self.data / 'archive' / '2026' / '10' / '2026-10-28.md'
         self.assertTrue(archive.exists())
-        self.assertIn('[原文](https://example.invalid/news)', archive.read_text())
+        self.assertIn('来源：[Test Music](https://example.invalid/news)', archive.read_text())
         self.assertIn('已剔除 1 条', ''.join(status['notes']))
 
     def test_sent_story_is_not_repeated_the_next_day(self):

@@ -1,7 +1,9 @@
 import argparse
 import json
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -35,6 +37,14 @@ class WindowAndScheduleTests(unittest.TestCase):
         self.assertFalse(report.is_item_in_report_window(datetime(2026, 12, 12, 9, 19, tzinfo=TZ), report_dt))
         self.assertFalse(report.is_item_in_report_window(datetime(2026, 12, 14, 9, 21, tzinfo=TZ), report_dt))
         self.assertFalse(report.is_item_in_report_window(None, report_dt))
+
+    def test_schedule_after_midnight_still_files_the_missed_morning(self):
+        args = argparse.Namespace(date=None, timezone="Asia/Shanghai")
+        crossed = datetime(2026, 12, 16, 0, 40, tzinfo=TZ)
+        with patch.object(report, "current_datetime", return_value=crossed), \
+             patch.dict("os.environ", {"GITHUB_EVENT_NAME": "schedule"}):
+            resolved = report.resolve_report_datetime(args)
+        self.assertEqual(resolved.date().isoformat(), "2026-12-15")
 
     def test_schedule_before_cutoff_belongs_to_the_previous_day(self):
         args = argparse.Namespace(date=None, timezone="Asia/Shanghai")
@@ -121,6 +131,19 @@ class StoryMemoryTests(unittest.TestCase):
         self.assertTrue(report.delivery_already_sent(state, "2026-12-11"))
         self.assertTrue(report.delivery_already_sent(state, "2026-12-12"))
         self.assertFalse(report.delivery_already_sent(state, "2026-12-13"))
+
+    def test_committed_archive_counts_as_sent_and_a_missing_day_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            with patch.object(report, "ARCHIVE_DIR", archive):
+                self.assertFalse(report.delivery_already_sent({}, "2026-12-15"))
+                self.assertFalse(report.delivery_already_sent({}, "2026-12-16"))
+                path = archive / "2026" / "12" / "2026-12-15.md"
+                path.parent.mkdir(parents=True)
+                path.write_text("海外舆情日报 · 2026-12-15\n", encoding="utf-8")
+                (archive / "schedule-keepalive.txt").write_text("2026-12-16T00:00:00Z\n", encoding="utf-8")
+                self.assertTrue(report.delivery_already_sent({}, "2026-12-15"))
+                self.assertFalse(report.delivery_already_sent({}, "2026-12-16"))
 
 
 class TranslationCleanupTests(unittest.TestCase):
@@ -252,17 +275,28 @@ class TranslationCleanupTests(unittest.TestCase):
 
 
 class CardFormatTests(unittest.TestCase):
-    def test_news_line_is_one_sentence_with_source_link(self):
+    def test_news_item_is_headline_detail_and_linked_source(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
-        entry.cn_title = "艺人宣布新专辑"
-        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        entry.cn_title = "艺人｜宣布六月新专辑"
+        entry.cn_summary = "新专辑共十二首歌，发行日会影响当周歌单和首页推荐位。"
         lines = report.section_item_lines(entry, "standard")
-        self.assertEqual(len(lines), 1)
-        rendered = lines[0]
-        self.assertNotIn("**", rendered)
-        self.assertIn("十二首歌", rendered)
-        self.assertIn("Billboard · [原文](https://example.invalid/news)", rendered)
-        self.assertLessEqual(report.cjk_len(rendered.split(" — ")[0]), 60)
+        self.assertEqual(lines[0], "• 艺人｜宣布六月新专辑")
+        self.assertIn("十二首", lines[1])
+        self.assertNotIn("宣布六月新专辑", lines[1])
+        self.assertEqual(lines[2], "来源：[Billboard](https://example.invalid/news)")
+        rendered = report.render_news_items([entry])
+        self.assertIn("**• 艺人｜宣布六月新专辑**", rendered)
+        self.assertNotIn("原文", rendered)
+        self.assertNotIn("查看详情", rendered)
+
+    def test_share_bar_and_mid_sentence_openings_are_rejected(self):
+        self.assertTrue(report.key_line_problems("请重试封面图片后，普京仍在峰会上否认俄罗斯入侵乌克兰的说法"))
+        self.assertIn("句子残缺", report.key_line_problems("他的持续影响力提醒我们，艺术表达可以帮助更多听众感到被接纳和重视"))
+        cleaned = report.strip_page_chrome(
+            "Rosalía will premiere a concert film of the LUX tour. Share on WhatsApp Copy link 2 hours ago"
+        )
+        self.assertIn("concert film", cleaned)
+        self.assertNotIn("WhatsApp", cleaned)
 
     def test_empty_summary_is_omitted(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
@@ -271,7 +305,8 @@ class CardFormatTests(unittest.TestCase):
 
     def test_classic_card_is_valid_for_the_custom_bot(self):
         entry = item("Artist announces a new album", "https://example.invalid/news", "head_releases", "billboard", "Billboard")
-        entry.cn_summary = "该艺人宣布新专辑将于六月发行，共十二首歌，会影响当周歌单和首页推荐位。"
+        entry.cn_title = "艺人｜宣布六月新专辑"
+        entry.cn_summary = "新专辑共十二首歌，发行日会影响当周歌单和首页推荐位。"
         blank = item("No summary", "https://example.invalid/blank", "head_releases", "billboard", "Billboard")
         sections = report.empty_report_sections()
         sections["head_releases"] = [blank, entry]
@@ -280,7 +315,6 @@ class CardFormatTests(unittest.TestCase):
             sections,
             {"today": [], "week": [], "advance": []},
             [],
-            action_plan={"app_actions": ["为这张新专辑准备首页推荐位和推送文案。"], "social_actions": [], "localization_actions": [], "watchouts": []},
             notice="本期为直接翻译版。",
         )
         self.assertEqual(report.card_structure_errors(payload), [])
@@ -290,21 +324,64 @@ class CardFormatTests(unittest.TestCase):
         self.assertEqual(card["header"]["template"], "blue")
         self.assertEqual(card["header"]["title"]["content"], "海外舆情日报 · 2026-12-14")
         elements = card["elements"]
-        self.assertTrue(any(element.get("tag") == "hr" for element in elements))
-        self.assertEqual(elements[-1]["tag"], "note")
-        self.assertIn("直接翻译版", elements[-1]["elements"][0]["content"])
-        markdown = "\n".join(
-            (element.get("text") or {}).get("content", "")
-            for element in elements if element.get("tag") == "div"
-        )
-        self.assertIn("🎵 头部发行", markdown)
-        self.assertIn("💡 运营建议", markdown)
-        self.assertIn("[原文](https://example.invalid/news)", markdown)
+        self.assertEqual([element["tag"] for element in elements], ["markdown"])
+        markdown = elements[0]["content"]
+        self.assertNotIn("\n\n", markdown)
+        self.assertTrue(markdown.startswith("**🎵 头部发行**\n"))
+        self.assertIn("**• 艺人｜宣布六月新专辑**", markdown)
+        self.assertIn("来源：[Billboard](https://example.invalid/news)", markdown)
+        self.assertNotIn("运营建议", markdown)
+        self.assertNotIn("同一事件不跨栏目", markdown)
+        self.assertNotIn("原文", markdown)
+        self.assertNotIn("查看详情", markdown)
         self.assertNotIn("example.invalid/blank", markdown)
         self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 30000)
         simplified = report.simplified_card_payload(payload)
         self.assertEqual(report.card_structure_errors(simplified), [])
-        self.assertTrue(all(element["tag"] != "note" for element in simplified["card"]["elements"]))
+        self.assertEqual(simplified["card"]["elements"][0]["tag"], "div")
+        self.assertEqual(simplified["card"]["elements"][0]["text"]["tag"], "lark_md")
+
+    def test_items_in_one_section_have_no_blank_line(self):
+        def entry(title, link):
+            row = item(title, link, "head_releases", "billboard", "Billboard")
+            row.cn_title = title
+            row.cn_summary = "新专辑共十二首歌，发行日会影响当周歌单和首页推荐位。"
+            return row
+        sections = report.empty_report_sections()
+        sections["head_releases"] = [
+            entry("艺人甲｜宣布六月新专辑", "https://example.invalid/a"),
+            entry("艺人乙｜公布巡演首站", "https://example.invalid/b"),
+        ]
+        sections["politics"] = [
+            item("A leader comments on a summit", "https://example.invalid/p", "politics", "bbc", "BBC"),
+        ]
+        sections["politics"][0].cn_title = "领导人｜回应峰会批评"
+        sections["politics"][0].cn_summary = "这是峰会第一天的回应，用来说明双方都要同意才能收场。"
+        payload = report.build_card_payload(
+            datetime(2026, 12, 15, 9, 20, tzinfo=TZ),
+            sections,
+            {"today": [], "week": [], "advance": []},
+            [],
+        )
+        elements = payload["card"]["elements"]
+        self.assertEqual([element["tag"] for element in elements], ["markdown", "hr", "markdown"])
+        head = elements[0]["content"]
+        self.assertNotIn("\n\n", head)
+        self.assertEqual(head.count("来源："), 2)
+        self.assertIn("**• 艺人甲｜宣布六月新专辑**\n", head)
+        self.assertNotIn("节庆", head)
+        self.assertNotIn("运营建议", "\n".join(element.get("content", "") for element in elements if element["tag"] == "markdown"))
+        priced = report.build_card_payload(
+            datetime(2026, 12, 15, 9, 20, tzinfo=TZ),
+            sections,
+            {"today": [], "week": [], "advance": []},
+            [{"service": "Spotify", "before": ["$10.99"], "after": ["$11.99"], "link": "https://example.invalid/price"}],
+        )
+        priced_text = "\n".join(
+            element.get("content", "") for element in priced["card"]["elements"] if element["tag"] == "markdown"
+        )
+        self.assertNotIn("订阅价格", priced_text)
+        self.assertNotIn("example.invalid/price", priced_text)
 
 
 if __name__ == "__main__":

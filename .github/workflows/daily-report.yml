@@ -9,7 +9,10 @@ concurrency:
 
 on:
   schedule:
+    # 09:20 Beijing. GitHub may delay this; the later cron is the same report.
     - cron: '20 1 * * *'
+    # 16:20 Beijing. Skips when that morning's report was already delivered.
+    - cron: '20 8 * * *'
   workflow_dispatch:
     inputs:
       report_date:

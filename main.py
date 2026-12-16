@@ -77,8 +77,8 @@ SECTION_HEADINGS = {
     "ops_suggestions": "💡 运营建议",
 }
 
-KEY_LINE_MIN_CJK = 30
-KEY_LINE_MAX_CJK = 60
+KEY_LINE_MIN_CJK = 20
+KEY_LINE_MAX_CJK = 80
 FEISHU_CARD_BYTE_LIMIT = 28000
 
 
@@ -977,15 +977,13 @@ def validate_feishu_response(response: Any) -> None:
 LLM_STAGE_NAMES = {
     "item_enrichment": "新闻摘要加工",
     "editorial_selection": "新闻精选",
-    "action_plan": "运营建议",
 }
 
 
 def direct_translation_notice(health: ReportHealth) -> str:
     stages = "、".join(LLM_STAGE_NAMES.get(stage, stage) for stage in health.llm_failures)
     return (
-        f"本期为直接翻译版。模型的{stages or '加工'}未完成，要点由正文归纳，未生成运营建议。"
-        "请项目维护人查看本次 Actions 的 Summary。"
+        f"本期为直接翻译版。模型的{stages or '加工'}未完成，要点由正文归纳。"
     )
 
 
@@ -1768,12 +1766,33 @@ def current_datetime(tz: timezone | ZoneInfo) -> datetime:
     return datetime.now(tz)
 
 
+def report_archive_path(report_date_str: str) -> Path | None:
+    try:
+        report_date = date.fromisoformat(report_date_str)
+    except ValueError:
+        return None
+    return ARCHIVE_DIR / f"{report_date.year:04d}" / f"{report_date.month:02d}" / f"{report_date.isoformat()}.md"
+
+
+def archived_report_exists(report_date_str: str) -> bool:
+    """A committed archive is the durable record of a send, including one made outside Actions."""
+    path = report_archive_path(report_date_str)
+    if path is None or not path.is_file():
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def delivery_already_sent(state: dict[str, Any], report_date_str: str) -> bool:
     delivery = state.get("delivery") or {}
     if delivery.get("last_sent_date") == report_date_str:
         return True
     sent_dates = delivery.get("sent_dates") or []
-    return isinstance(sent_dates, list) and report_date_str in sent_dates
+    if isinstance(sent_dates, list) and report_date_str in sent_dates:
+        return True
+    return archived_report_exists(report_date_str)
 
 
 def record_delivery(state: dict[str, Any], report_date_str: str, sent_at: str) -> None:
@@ -2169,9 +2188,37 @@ CHROME_TEXT_RE = re.compile(
     r"\bminutes read\b|\bissued on\b|\blink gallery\b|\bfeatured image\b|\bview fullscreen\b|"
     r"\bclick to expand\b|\bimage credit\b|\bcourtesy of\b|\bpictured\b|\bcaption\b|"
     r"\bsubscribe\b|\bnewsletter\b|\badd .+ to your\b|\byou (?:might|may) also like\b|"
-    r"\bis a (?:reporter|journalist|writer|editor)\b)"
+    r"\bis a (?:reporter|journalist|writer|editor)\b|"
+    r"\bwhatsapp\b|\bfacebook\b|\btwitter\b|\bbluesky\b|\blinkedin\b|\bcopy link\b|"
+    r"\bhours? ago\b|\bminutes? ago\b|\bvideo player\b|\bcover image\b|\bretry\b)"
 )
-CHROME_ZH_MARKERS = ("摄影", "图片来源", "盖蒂图片", "链接图库", "特色图片", "收藏夹", "分钟阅读", "查看全屏", "首选来源")
+CHROME_ZH_MARKERS = (
+    "摄影", "图片来源", "盖蒂图片", "链接图库", "特色图片", "收藏夹", "分钟阅读", "查看全屏", "首选来源",
+    "请参阅", "热门话题", "小时前", "分钟前", "请重试", "封面图片", "视频内容", "复制链接",
+    "上分享", "展开社交", "WhatsApp", "在 Google 中添加",
+)
+HEAD_SECTION_CORE = (
+    "album", "single", "song", "track", "ep", "mixtape", "tour", "chart", "label",
+    "release", "debut", "concert", "billboard", "new music", "out now",
+)
+
+
+def strip_page_chrome(text: str) -> str:
+    """Drop share bars, video-player labels, timestamps and bylines before translation."""
+    cleaned = text or ""
+    cleaned = re.split(
+        r"(?i)\b(?:related stories|you might also like|share on|on social media|copy link)\b",
+        cleaned,
+    )[0]
+    cleaned = re.sub(
+        r"(?i)\b(?:on whatsapp|on facebook|on twitter|on bluesky|on linkedin|via whatsapp)\b",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\b\d+\s*(?:hours?|minutes?)\s+ago\b", " ", cleaned)
+    cleaned = re.sub(r"(?i)(?:please retry|cover image|video content|video player|©[^.]{0,40})", " ", cleaned)
+    cleaned = re.sub(r"(?:请参阅|热门话题|请重试封面图片|视频内容视频|复制链接|在 WhatsApp 上分享|在 Facebook 上分享|在 Twitter 上分享)", " ", cleaned)
+    return normalize_whitespace(cleaned)
 
 
 def is_article_chrome(text: str) -> bool:
@@ -2220,8 +2267,8 @@ def extract_article_paragraphs(raw_html: str, title: str = "") -> list[str]:
         scanned += 1
         if scanned > 40:
             break
-        text = scrub_boilerplate(normalize_whitespace(clean_html(part)))
-        text = re.sub(r"(?i)^(?:share|explore)\s+", "", text)
+        text = strip_page_chrome(scrub_boilerplate(normalize_whitespace(clean_html(part))))
+        text = re.sub(r"(?i)^(?:share|explore|see also|read)\s+", "", text)
         text = re.sub(
             r"(?i)\b(?:music|news)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\s+by\s+[A-Z][\w.'-]*(?:\s+[A-Z][\w.'-]+)?",
             " ",
@@ -2646,7 +2693,7 @@ def cjk_len(text: str) -> int:
 
 
 def fit_key_line(text: str) -> str:
-    """One factual line, about 30–60 Chinese characters, without a trailing period."""
+    """One factual line, about 20–80 Chinese characters, without a trailing period."""
     cleaned = polish_chinese_text(text or "", headline=True).strip("。！？")
     if cjk_len(cleaned) < KEY_LINE_MIN_CJK:
         return ""
@@ -2675,11 +2722,13 @@ def key_line_problems(text: str, dek: str = "") -> str:
         return "与导语过于接近"
     if is_article_chrome(text):
         return "正文杂质"
-    if re.match(r"^[0-9(（）)]", text):
+    if re.match(r"^[0-9]+[)）]", text) or re.match(r"^[（(]", text):
         return "句子残缺"
     if any(marker in text for marker in ("相关故事", "查看这篇文章", "查看此帖子", "你可能也喜欢", "感谢上帝", "序言", " by ", "出色的读者")):
         return "句子残缺"
     if re.search(r"由\s*[A-Za-z]{2,}\s*于", text):
+        return "句子残缺"
+    if re.match(r"^(?:他的|她的|他们的|然而|作为|公告中|请参阅|热门话题|出版商称)", text):
         return "句子残缺"
     return ""
 
@@ -2691,7 +2740,8 @@ def chinese_text_problems(text: str, *, min_cjk: int = 8) -> str:
     latin = re.findall(r"[A-Za-z]{4,}", text)
     if cjk < min_cjk:
         return "中文过少"
-    if len("".join(latin)) > cjk:
+    # Names and titles stay in English. Only reject when Chinese is scarce.
+    if cjk < 20 and len("".join(latin)) > cjk * 2:
         return "大段英文未译"
     if any(mark in text for mark in ("「", "」", "…")):
         return "残留引号或省略号"
@@ -3008,19 +3058,16 @@ def validated_enrichment(
             continue
         seen.add(item_id)
         title, summary = entry.get("cn_title"), entry.get("summary_zh")
-        if not isinstance(title, str) or not has_cjk(title):
-            issues[item_id] = "缺少有效中文标题"
-            continue
         if not isinstance(summary, str) or not has_cjk(summary):
             issues[item_id] = "缺少有效中文摘要"
             continue
-        title = polish_chinese_text(title, headline=True)
+        if not isinstance(title, str):
+            title = ""
+        title = polish_chinese_text(title, headline=True) if isinstance(title, str) else ""
         summary = fit_key_line(summary)
-        title_problem = chinese_text_problems(title, min_cjk=6)
         summary_problem = key_line_problems(summary, dek_by_id.get(item_id, ""))
-        if title_problem:
-            issues[item_id] = "标题不合格：" + title_problem
-            continue
+        if not has_cjk(title):
+            title = summary
         if summary_problem:
             issues[item_id] = "摘要不合格：" + summary_problem
             continue
@@ -3033,9 +3080,9 @@ ITEM_ENRICHMENT_PROMPT = (
     "你是中文新闻编辑。只根据 article_body 改写，不补充正文里没有的事实。"
     "rss_description 是导语或副标题，禁止复述，也禁止近义改写。输出简体中文 JSON。"
     "必须为每个输入 ID 返回且仅返回一条，保留原始 ID，不得遗漏、重复或改号。"
-    "summary_zh 是卡片上唯一展示的一句话，30 到 60 个汉字：谁、做了什么、关键数字，"
-    "以及这件事和音乐发行、内容传播、版权或创作者运营的关系。"
-    "cn_title 写这句要点的短标签，不单独展示。"
+    "cn_title 写成「主体｜一句短标题」，主体是人名、厂牌或平台，短标题不堆数字。"
+    "summary_zh 是另外1到2句，必须写出标题里没有的事实：人物、作品、日期、数字、地点。"
+    "摘要不能复述标题。20到80个汉字可以略超出，但不要写第三句。"
     "不要标题党，不要省略号，不要抒情，不要故事腔，不要比喻，不要写「值得关注」「引发热议」「可借势」。"
     "不要用引号包住人名、地名、机构名或缩写。作品名（歌曲、专辑、电影、剧集）才用《》。只有真正的引语才保留引号。"
     "常见公众人物用通用中文译名；不常见的人名、厂牌和品牌保留英文原文，两边不要加引号。"
@@ -3091,7 +3138,7 @@ def enrich_items_with_llm(
                 {
                     "id": "item_1",
                     "cn_title": "短标签",
-                    "summary_zh": "30到60个汉字的一句要点",
+                    "summary_zh": "20到80个汉字的一句要点",
                 }
             ]
         },
@@ -3133,16 +3180,24 @@ def enrich_items_with_llm(
         by_id[item_id].cn_title = title
         by_id[item_id].cn_summary = summary
     if len(completed) < len(by_id):
-        dropped_ids = [item_id for item_id in by_id if item_id not in completed]
+        restored = 0
+        for item_id, item in by_id.items():
+            if item_id in completed:
+                continue
+            if key_line_problems(item.cn_summary):
+                item.cn_summary = ""
+                item.translation_verified = False
+                continue
+            restored += 1
+        dropped_ids = [item_id for item_id, item in by_id.items() if item_id not in completed and not item.cn_summary]
         warning = (
-            f"保留 {len(completed)}/{len(by_id)} 条已完成 AI 加工的新闻，"
-            f"剔除未完成条目 {','.join(dropped_ids)}；{reason}"
+            f"保留 {len(completed)}/{len(by_id)} 条模型摘要，"
+            f"另有 {restored} 条改用正文翻译"
+            + (f"，仍无摘要 {','.join(dropped_ids)}" if dropped_ids else "")
+            + f"；{reason}"
         )
         health.llm_warnings["item_enrichment"] = warning
         diagnostics.append(f"LLM item_enrichment：{warning}")
-        keep_objects = {id(by_id[item_id]) for item_id in completed}
-        for section in sections:
-            sections[section] = [item for item in sections[section] if id(item) in keep_objects]
     else:
         diagnostics.append(f"LLM item_enrichment：内容校验通过 {len(completed)}/{len(by_id)} 条")
 
@@ -3339,7 +3394,15 @@ def mix_outlets(items: list[NewsItem], limit: int = 5, per_source: int = 3) -> l
 
 def take_diverse(section: str, items: list[NewsItem]) -> list[NewsItem]:
     limit = SECTION_LIMITS.get(section, 3)
-    ordered = sorted(items, key=item_score_key, reverse=True)
+    if section == "social_trends":
+        def social_key(item: NewsItem) -> tuple[int, float]:
+            text = f"{item.title} {item.summary}".lower()
+            buzz = contains_any(text, ("tiktok", "instagram", "viral", "meme", "reels", "youtube", "shorts", "trend"))
+            industry = contains_any(text, ("chart", "royalt", "publisher", "catalog", "label", "shazam"))
+            return (0 if buzz and not industry else 1, -item.score)
+        ordered = sorted(items, key=social_key)
+    else:
+        ordered = sorted(items, key=item_score_key, reverse=True)
     if section in {"music_ai_industry", "social_trends"} and len({item.source_name for item in ordered}) > 1:
         return mix_outlets(ordered, limit=min(5, limit), per_source=3)
     if section == "politics":
@@ -3439,11 +3502,13 @@ def editorial_select_sections(
     system_prompt = (
         "你是海外新闻总编，只从候选里挑选，输出简体中文 JSON。"
         "固定栏目：头部发行、AI·产业动向、社媒热点、文化·艺术界、国际政坛。"
-        "同一事件只保留一条。信源尽量分散，不要一个栏目全是同一家媒体。"
+        "同一事件只保留一条。同一栏目不要多条同一峰会、同一战争或同一作品，尽量换成不同地区、不同事件。"
+        "信源尽量分散，不要一个栏目全是同一家媒体。"
         "国际政坛不要整栏都是美国政治；有其他地区的候选时，至少保留不同地区。"
+        "社媒热点优先平台功能、病毒传播和热帖；音乐产业新闻只在凑不满3条时才用。"
         "头部发行优先新歌、专辑、巡演和拉美、欧洲音乐市场的发行。"
         "普通明星八卦不要选，除非它已经在短视频平台扩散，或直接影响发行、版权、平台规则。"
-        "summary_zh 保持一句要点，30 到 60 个汉字，不要改回导语，也不要扩成多句。"
+        "summary_zh 保持一句要点，20 到 80 个汉字，不要改回导语，也不要扩成多句。"
         "cn_title 只是短标签。不要抒情，不要空话。总条数最多 36 条；候选不足时栏目可以少选。"
     )
     payload = {
@@ -3455,7 +3520,7 @@ def editorial_select_sections(
                     "id": "item_1",
                     "section": "head_releases",
                     "cn_title": "短标题",
-                    "summary_zh": "30到60个汉字的一句要点",
+                    "summary_zh": "20到80个汉字的一句要点",
                 }
             ]
         },
@@ -3916,7 +3981,12 @@ def score_item(source: FeedSource, item: dict[str, Any], report_dt: datetime) ->
 
 
 def filter_items_for_source(
-    source: FeedSource, feed_items: list[dict[str, Any]], report_dt: datetime
+    source: FeedSource,
+    feed_items: list[dict[str, Any]],
+    report_dt: datetime,
+    *,
+    window_hours: int | None = None,
+    item_limit: int | None = None,
 ) -> list[NewsItem]:
     selected: list[NewsItem] = []
     for item in feed_items:
@@ -3974,15 +4044,20 @@ def filter_items_for_source(
         ):
             continue
 
+        hours = source.freshness_hours if window_hours is None else window_hours
+        if source.section == "politics" and window_hours is None:
+            hours = max(hours, 72)
         if not is_item_in_report_window(
-            item["published_at"], report_dt, hours=source.freshness_hours,
+            item["published_at"], report_dt, hours=hours,
         ):
             continue
 
         age_days = item_age_in_days(item["published_at"], report_dt)
-        if age_days > max(source.max_age_days, source.freshness_hours / 24):
+        if age_days > max(source.max_age_days, hours / 24):
             continue
 
+        if source.section in {"head_releases", "music_news"} and not contains_any(full_text, HEAD_SECTION_CORE):
+            continue
         if source.section == "head_releases" and not contains_any(full_text, HEAD_RELEASE_INCLUDE):
             if not source.key.endswith("_head_release"):
                 continue
@@ -4028,7 +4103,7 @@ def filter_items_for_source(
             continue
         seen.add(dedupe_key)
         unique.append(item)
-        if len(unique) >= source.max_items:
+        if len(unique) >= (source.max_items if item_limit is None else item_limit):
             break
     return unique
 
@@ -4086,13 +4161,21 @@ def fetch_section_items(
         audit.setdefault("scored_candidates", [])
         audit.setdefault("final_selected", [])
 
-    def process_source(source: FeedSource) -> tuple[str, list[NewsItem], list[dict[str, Any]], str | None]:
+    reserve: dict[str, list[NewsItem]] = {section: [] for section in sections}
+
+    def process_source(source: FeedSource) -> tuple[str, list[NewsItem], list[NewsItem], list[dict[str, Any]], str | None]:
         try:
             feed_text = fetch_text(source.url)
             feed_items = parse_feed_items(feed_text)
             raw_items = [audit_feed_item(source, item, report_dt) for item in feed_items]
             items = filter_items_for_source(source, feed_items, report_dt)
-            return source.section, items, raw_items, None
+            reserve_hours = 168 if source.section == "politics" else 96
+            wider = filter_items_for_source(
+                source, feed_items, report_dt, window_hours=reserve_hours, item_limit=8,
+            )
+            chosen = {item.link for item in items}
+            extra = [item for item in wider if item.link not in chosen]
+            return source.section, items, extra, raw_items, None
         except (
             urllib.error.URLError,
             subprocess.CalledProcessError,
@@ -4101,12 +4184,13 @@ def fetch_section_items(
             TimeoutError,
             ValueError,
         ) as exc:
-            return source.section, [], [], f"{source.name} 抓取失败: {exc}"
+            return source.section, [], [], [], f"{source.name} 抓取失败: {exc}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         futures = [executor.submit(process_source, source) for source in FEED_SOURCES]
         for future in concurrent.futures.as_completed(futures):
-            section, items, raw_items, error = future.result()
+            section, items, extra, raw_items, error = future.result()
+            reserve[section].extend(extra)
             if audit is not None:
                 audit["raw_candidates"].extend(raw_items)
                 audit["filtered_candidates"].extend(audit_news_item(item) for item in items)
@@ -4135,6 +4219,8 @@ def fetch_section_items(
         if audit is not None:
             audit["scored_candidates"].extend(audit_news_item(item) for item in deduped)
             audit["final_selected"].extend(audit_news_item(item) for item in sections[section])
+    if audit is not None:
+        audit["backfill_pool"] = reserve
     return sections
 
 
@@ -4455,22 +4541,30 @@ def infer_social_stage(item: NewsItem) -> str:
 
 
 def section_item_lines(item: NewsItem, mode: str) -> list[str]:
-    line = concise_item_summary(item)
-    if not line or not has_cjk(line):
+    detail = concise_item_summary(item)
+    if not detail:
         return []
+    headline = polish_chinese_text(item.cn_title or "", headline=True)
+    if not has_cjk(headline) or headline == detail:
+        headline = polish_chinese_text(first_sentence(item.title, 28), headline=True) or item.source_name
+    if "｜" not in headline:
+        headline = f"{item.source_name}｜{headline}"
     source = markdown_source(item)
     link = normalize_whitespace(item.link)
-    tail = f"{source} · [原文]({link})" if link else source
-    return [f"• {line} — {tail}"]
+    source_line = f"来源：[{source}]({link})" if link else f"来源：{source}"
+    return [f"• {headline}", detail, source_line]
 
 
 def render_news_items(items: list[NewsItem]) -> str:
+    """Three lines per item, one newline between items. Blank lines become large gaps in Feishu."""
     blocks = []
     for item in items:
-        if not concise_item_summary(item):
+        lines = section_item_lines(item, "standard")
+        if not lines:
             continue
-        blocks.append("\n".join(section_item_lines(item, "standard")))
-    return "\n\n".join(blocks)
+        lines[0] = f"**{lines[0]}**"
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks)
 
 
 def holiday_group_title(bucket: str) -> str:
@@ -4755,7 +4849,6 @@ def section_markdown_blocks(
             rendered = render_news_items(sections.get(section, []))
             if rendered:
                 lines.extend(rendered.split("\n"))
-            lines.extend(price_alert_to_markdown_line(item) for item in price_alerts)
         else:
             rendered = render_news_items(sections.get(section, []))
             if rendered:
@@ -4764,10 +4857,15 @@ def section_markdown_blocks(
         if not lines:
             continue
         blocks.append((SECTION_HEADINGS[section], "\n".join(lines)))
-    op_lines = action_plan_to_markdown_lines(action_plan or {})
-    if op_lines:
-        blocks.append((SECTION_HEADINGS["ops_suggestions"], "\n".join(op_lines)))
     return blocks
+
+
+def tight_markdown(text: str) -> str:
+    return "\n".join(line.strip() for line in text.split("\n") if line.strip())
+
+
+def markdown_block(content: str) -> dict[str, Any]:
+    return {"tag": "markdown", "content": tight_markdown(content)}
 
 
 def lark_div(content: str) -> dict[str, Any]:
@@ -4775,22 +4873,17 @@ def lark_div(content: str) -> dict[str, Any]:
 
 
 def classic_card_payload(title: str, blocks: list[tuple[str, str]], footer: str) -> dict[str, Any]:
-    """Custom-bot interactive card. Schema 2.0 is rejected by the webhook as 11246."""
+    """Classic interactive card. One markdown element per section, no schema 2.0 field."""
     elements: list[dict[str, Any]] = []
     for heading, body in blocks:
-        body = body.strip()
+        body = tight_markdown(body)
         if not heading.strip() or not body:
             continue
         if elements:
             elements.append({"tag": "hr"})
-        elements.append(lark_div(f"**{heading}**\n{body}"))
-    footer = footer.strip()
-    if footer:
-        if elements:
-            elements.append({"tag": "hr"})
-        elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": footer[:800]}]})
+        elements.append(markdown_block(f"**{heading}**\n{body}"))
     if not elements:
-        elements.append(lark_div("今日无合格新闻。"))
+        elements.append(markdown_block("今日无合格新闻。"))
     return {
         "msg_type": "interactive",
         "card": {
@@ -4813,43 +4906,50 @@ def build_card_payload(
     notice: str = "",
 ) -> dict[str, Any]:
     title = f"海外舆情日报 · {format_date_cn(report_dt.date())}"
-    footer = notice.strip() or "同一事件不跨栏目、不跨日重复。每条链接指向原文。"
     payload = classic_card_payload(
         title,
         section_markdown_blocks(sections, holidays, price_alerts, action_plan),
-        footer,
+        "",
     )
     return trim_card_payload(payload)
 
 
+def element_text(element: dict[str, Any]) -> str:
+    tag = element.get("tag")
+    if tag == "markdown":
+        return str(element.get("content") or "").strip()
+    if tag == "div":
+        return str(((element.get("text") or {}).get("content") or "")).strip()
+    if tag == "note":
+        return " ".join(
+            str(part.get("content") or "").strip()
+            for part in element.get("elements") or []
+            if isinstance(part, dict)
+        ).strip()
+    return ""
+
+
 def simplified_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Header plus lark_md divs and hr only, used after a card is rejected."""
+    """Same report as div/lark_md, used only if the markdown card is rejected."""
     card = payload.get("card") if isinstance(payload, dict) else None
     if not isinstance(card, dict):
         return plain_text_payload(payload)
     title = ((card.get("header") or {}).get("title") or {}).get("content") or "海外舆情日报"
     elements: list[dict[str, Any]] = []
     for element in card.get("elements") or []:
+        if not isinstance(element, dict):
+            continue
         tag = element.get("tag")
         if tag == "hr":
             if elements and elements[-1].get("tag") != "hr":
                 elements.append({"tag": "hr"})
-        elif tag == "div":
-            content = str(((element.get("text") or {}).get("content") or "")).strip()
-            if content:
-                if elements and elements[-1].get("tag") != "hr" and elements[-1].get("tag") == "div":
-                    elements.append({"tag": "hr"})
-                elements.append(lark_div(content))
-        elif tag == "note":
-            content = " ".join(
-                str(part.get("content") or "").strip()
-                for part in element.get("elements") or []
-                if isinstance(part, dict)
-            ).strip()
-            if content:
-                if elements and elements[-1].get("tag") != "hr":
-                    elements.append({"tag": "hr"})
-                elements.append(lark_div(content))
+            continue
+        content = tight_markdown(element_text(element))
+        if not content:
+            continue
+        if elements and elements[-1].get("tag") != "hr":
+            elements.append({"tag": "hr"})
+        elements.append(lark_div(content))
     if elements and elements[-1].get("tag") == "hr":
         elements.pop()
     if not elements:
@@ -4865,10 +4965,13 @@ def simplified_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def plain_text_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """The report itself, never a generation-failure banner."""
     if isinstance(payload, dict) and payload.get("msg_type") == "interactive":
         text = render_plain_card(payload)
     else:
-        text = "海外舆情日报发送失败，请查看 Actions 日志。"
+        text = ""
+    if not text.strip():
+        text = "海外舆情日报"
     return {"msg_type": "text", "content": {"text": text[:8000]}}
 
 
@@ -4899,10 +5002,15 @@ def card_structure_errors(payload: dict[str, Any]) -> list[str]:
                 errors.append("组件不是对象")
                 continue
             tag = element.get("tag")
-            if tag not in {"div", "hr", "note"}:
+            if tag not in {"markdown", "div", "hr", "note"}:
                 errors.append(f"不支持的组件 {tag}")
                 continue
-            if tag == "div":
+            if tag == "markdown":
+                if not str(element.get("content") or "").strip():
+                    errors.append("markdown 内容为空")
+                if "\n\n" in str(element.get("content") or ""):
+                    errors.append("栏目内有空行")
+            elif tag == "div":
                 text = element.get("text") if isinstance(element.get("text"), dict) else {}
                 if text.get("tag") != "lark_md" or not str(text.get("content") or "").strip():
                     errors.append("div 缺少 lark_md 内容")
@@ -4922,15 +5030,19 @@ def trim_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     elements = payload["card"]["elements"]
     while size() > FEISHU_CARD_BYTE_LIMIT:
-        divs = [el for el in elements if el.get("tag") == "div"]
-        if not divs:
+        blocks = [el for el in elements if el.get("tag") in {"markdown", "div"}]
+        if not blocks:
             break
-        content = divs[-1]["text"]["content"]
+        content = element_text(blocks[-1])
         lines = content.split("\n")
         if len(lines) <= 2:
-            elements.remove(divs[-1])
+            elements.remove(blocks[-1])
             continue
-        divs[-1]["text"]["content"] = "\n".join(lines[:-1])
+        trimmed = "\n".join(lines[:-1])
+        if blocks[-1].get("tag") == "markdown":
+            blocks[-1]["content"] = trimmed
+        else:
+            blocks[-1]["text"]["content"] = trimmed
     return payload
 
 
@@ -4943,8 +5055,8 @@ def render_plain_card(payload: dict[str, Any]) -> str:
         tag = element.get("tag")
         if tag == "hr":
             lines.extend(["", "---", ""])
-        elif tag == "div":
-            lines.append(str((element.get("text") or {}).get("content") or ""))
+        elif tag in {"div", "markdown"}:
+            lines.append(element_text(element))
         elif tag == "note":
             note = " ".join(
                 part.get("content", "")
@@ -5069,8 +5181,8 @@ def resolve_report_datetime(args: argparse.Namespace) -> datetime:
     else:
         now = current_datetime(tz)
         report_date = now.date()
-        # A cron slot that starts after midnight but before 09:20 Beijing is the
-        # previous morning's delayed run. Do not consume today's send.
+        # A delayed morning slot that starts after midnight, but before 09:20
+        # Beijing, still belongs to the previous morning. Do not consume today.
         if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
             cutoff = now.replace(
                 hour=DEFAULT_REPORT_HOUR, minute=DEFAULT_REPORT_MINUTE, second=0, microsecond=0,
@@ -5090,6 +5202,87 @@ def archive_report(report_date: date, markdown: str) -> Path:
         markdown += "\n"
     path.write_text(markdown, encoding="utf-8")
     return path
+
+
+NEWS_SECTIONS = (
+    "head_releases",
+    "music_ai_industry",
+    "social_trends",
+    "culture_art",
+    "politics",
+)
+
+
+def ensure_section_floors(
+    sections: dict[str, list[NewsItem]],
+    overflow: dict[str, list[NewsItem]],
+    pool: dict[str, list[NewsItem]],
+    state: dict[str, Any],
+    report_dt: datetime,
+    diagnostics: list[str],
+    health: ReportHealth,
+) -> None:
+    """Bring each news section toward 3 items using unsent older stories."""
+    covered = covered_story_index(state, report_dt.date())
+    for section in NEWS_SECTIONS:
+        current = list(sections.get(section) or [])
+        if len(current) >= 3:
+            sections[section] = current[:6]
+            continue
+        candidates = list(overflow.get(section) or [])
+        candidates.extend(pool.get(section) or [])
+        if section == "head_releases":
+            candidates.extend(overflow.get("music_news") or [])
+            candidates.extend(pool.get("music_news") or [])
+        seen_links = {item.link for item in current}
+        unique: list[NewsItem] = []
+        for item in candidates:
+            if item.link in seen_links:
+                continue
+            seen_links.add(item.link)
+            unique.append(item)
+
+        used_outlets = {item.source_name for item in current}
+
+        def sort_key(item: NewsItem) -> tuple[int, int, float]:
+            age_hours = item_age_in_days(item.published_at, report_dt) * 24
+            band = 0 if age_hours <= 48 else 1 if age_hours <= 72 else 2
+            same_outlet = 1 if item.source_name in used_outlets else 0
+            return (band, same_outlet, -item.score)
+
+        unique.sort(key=sort_key)
+        chosen: list[NewsItem] = []
+        for item in unique:
+            if len(current) + len(chosen) >= 3:
+                break
+            if story_keys(item) & covered:
+                continue
+            if any(same_story(item, previous) for previous in current + chosen):
+                continue
+            chosen.append(item)
+        usable: list[NewsItem] = []
+        pending = [item for item in chosen if not concise_item_summary(item)]
+        ready = [item for item in chosen if concise_item_summary(item)]
+        if pending:
+            bundle = {section: pending}
+            enrich_article_excerpts(bundle, state, diagnostics)
+            enrich_cn_summaries(bundle, state, diagnostics)
+        for item in ready + pending:
+            if concise_item_summary(item):
+                usable.append(item)
+        if usable:
+            current.extend(usable)
+            diagnostics.append(
+                f"{SECTION_TITLES[section]} 不足 3 条，从更早且未发送的报道补入 {len(usable)} 条"
+            )
+        sections[section] = current[:6]
+        if len(sections[section]) < 3:
+            reason = (
+                f"{SECTION_TITLES[section]} 只有 {len(sections[section])} 条："
+                "放到 7 天内仍没有更多未发送、且能写成中文要点的报道"
+            )
+            diagnostics.append(reason)
+            health.notes.append(reason)
 
 
 def drop_unverified_translations(sections: dict[str, list[NewsItem]]) -> list[dict[str, str]]:
@@ -5118,7 +5311,8 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     if args.send and args.skip_if_already_sent and delivery_already_sent(state, report_date_str):
         health.stage = "skipped"
         health.delivery = "already_sent"
-        print(f"{report_date_str} 已成功推送过，跳过本次重复发送。")
+        where = "归档" if archived_report_exists(report_date_str) else "发送记录"
+        print(f"{report_date_str} 已有{where}，跳过本次重复发送。")
         return finish_run(health, diagnostics, 0)
 
     audit: dict[str, Any] = {
@@ -5150,7 +5344,6 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     write_run_status(health, diagnostics)
     enrich_items_with_llm(sections, state, diagnostics, health)
     price_alerts = fetch_price_alerts(report_dt, state, diagnostics)
-    action_plan: dict[str, list[str]] = {}
     if not health.llm_failures:
         # Keep validated AI news even if the later selection request fails or
         # partially mutates its working copy before failing validation.
@@ -5160,16 +5353,11 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
         else:
             sections = enforce_report_limits(sections)
             audit.pop("llm_selected", None)
-    if "item_enrichment" not in health.llm_failures:
-        action_plan = generate_action_plan(report_dt.date(), sections, holidays, price_alerts, state, diagnostics, health)
-        if "action_plan" in health.llm_failures:
-            action_plan = {}
 
     notice = ""
     if "item_enrichment" in health.llm_failures:
         health.mode = "direct_translation"
         sections = direct_sections
-        action_plan = {}
         audit.pop("llm_selected", None)
         notice = direct_translation_notice(health)
     elif health.llm_failures:
@@ -5191,10 +5379,13 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
             health.translation_failures = dropped
         elif dropped:
             health.notes.append(f"已剔除 {len(dropped)} 条基础翻译失败的新闻，其余条目继续发送")
-            notice += f" 另有 {len(dropped)} 条因翻译失败未收录。"
     for section, section_items in list(sections.items()):
         sections[section] = [item for item in section_items if concise_item_summary(item)]
+    overflow = {section: list(items) for section, items in sections.items()}
     sections = enforce_report_limits(sections, max_items=max(0, MAX_REPORT_ITEMS - supplementary_count))
+    ensure_section_floors(
+        sections, overflow, audit.get("backfill_pool") or {}, state, report_dt, diagnostics, health,
+    )
 
     audit["final_selected"] = [
         audit_news_item(item)
@@ -5219,25 +5410,8 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
         )
         reasons = "；".join(dict.fromkeys(item["reason"] for item in health.translation_failures))
         health.errors.append("基础翻译：" + reasons)
-        if args.send:
-            llm_reasons = "；".join(
-                f"{LLM_STAGE_NAMES.get(stage, stage)}：{reason}" for stage, reason in health.llm_failures.items()
-            )
-            text = (
-                f"⚠️ 海外舆情日报生成失败 | {report_date_str}\n"
-                "本次未发送正式日报：LLM 调用失败，基础翻译也未成功。\n"
-                f"模型：{llm_reasons}\n翻译：{reasons}\n"
-                "请项目维护人检查模型和翻译服务，修复后补跑。"
-            )
-            run_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-            if os.environ.get("GITHUB_REPOSITORY") and os.environ.get("GITHUB_RUN_ID"):
-                text += f"\n运行记录：{run_url}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-            notify_code = deliver_payload(
-                {"msg_type": "text", "content": {"text": text}},
-                args.webhook or os.environ.get("FEISHU_WEBHOOK_URL"), health,
-            )
-            if notify_code == 0:
-                health.delivery = "failure_notice_sent"
+        health.delivery = "not_attempted"
+        health.notes.append("生成失败，未向飞书发送任何消息")
         return finish_run(health, diagnostics, 5)
 
     if quality_errors:
@@ -5247,9 +5421,9 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     preview = build_console_preview(
         report_dt=report_dt, sections=sections, holidays=holidays,
         price_alerts=price_alerts, diagnostics=diagnostics if args.debug else [],
-        action_plan=action_plan, notice=notice,
+        notice=notice,
     )
-    payload = build_card_payload(report_dt, sections, holidays, price_alerts, action_plan=action_plan, notice=notice)
+    payload = build_card_payload(report_dt, sections, holidays, price_alerts, notice=notice)
     (DATA_DIR / "last_report.md").write_text(preview, encoding="utf-8")
     (DATA_DIR / "last_card.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(preview)

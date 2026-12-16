@@ -22,7 +22,7 @@ def make_sections(count=30):
             link=f'https://news.invalid/{index + 1}', summary=f'Original details {index + 1}',
             published_at=datetime(2026, 10, 27, 12, tzinfo=ZoneInfo('Asia/Shanghai')),
             priority=100, tag='新闻', score=100, cn_title=f'原始直译标题{index + 1}',
-            cn_summary=f'原始直译摘要{index + 1}，包含新闻的基础信息。',
+            cn_summary='这条原文翻译说明艺人新专辑将于六月发行，共十二首歌，会影响当周歌单',
             article_excerpt=(
                 f'Executives confirmed a June release and a twelve-song tracklist for story {index + 1}. '
                 'Two streaming services reserved homepage slots for the first single this week.'
@@ -159,9 +159,9 @@ class EnrichmentRepairTests(unittest.TestCase):
         self.assertFalse(self.health.llm_failures)
         self.assertIn('item_enrichment', self.health.llm_warnings)
         kept = all_items(self.sections)
-        self.assertEqual([item.link for item in kept], ['https://news.invalid/1', 'https://news.invalid/3'])
-        self.assertEqual([item.cn_title for item in kept], [enriched('item_1')['cn_title'], enriched('item_3')['cn_title']])
-        self.assertEqual(asdict(originals[1]), missing_original)
+        self.assertEqual([item.link for item in kept], ['https://news.invalid/1', 'https://news.invalid/2', 'https://news.invalid/3'])
+        self.assertEqual([item.cn_title for item in (kept[0], kept[2])], [enriched('item_1')['cn_title'], enriched('item_3')['cn_title']])
+        self.assertEqual(kept[1].cn_summary, missing_original['cn_summary'])
         self.assertFalse(self.state.get('llm_cache'))
 
     def test_repair_http_failure_keeps_valid_ai_results_without_full_fallback(self):
@@ -185,8 +185,9 @@ class EnrichmentRepairTests(unittest.TestCase):
         self.assertFalse(self.health.llm_failures)
         self.assertIn('item_enrichment', self.health.llm_warnings)
         kept = all_items(self.sections)
-        self.assertEqual([item.link for item in kept], ['https://news.invalid/1', 'https://news.invalid/3'])
-        self.assertTrue(all(item.cn_title.startswith('模型加工') for item in kept))
+        self.assertEqual([item.link for item in kept], ['https://news.invalid/1', 'https://news.invalid/2', 'https://news.invalid/3'])
+        self.assertTrue(kept[0].cn_title.startswith('模型加工') and kept[2].cn_title.startswith('模型加工'))
+        self.assertFalse(kept[1].cn_title.startswith('模型加工'))
         self.assertNotIn('private-provider-detail', str(self.diagnostics))
 
     def test_zero_usable_results_after_bounded_repair_fails_without_mutation(self):
