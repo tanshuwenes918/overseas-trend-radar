@@ -371,6 +371,17 @@ class CardFormatTests(unittest.TestCase):
         self.assertIn("**• 艺人甲｜宣布六月新专辑**\n", head)
         self.assertNotIn("节庆", head)
         self.assertNotIn("运营建议", "\n".join(element.get("content", "") for element in elements if element["tag"] == "markdown"))
+        priced = report.build_card_payload(
+            datetime(2026, 12, 15, 9, 20, tzinfo=TZ),
+            sections,
+            {"today": [], "week": [], "advance": []},
+            [{"service": "Spotify", "before": ["$10.99"], "after": ["$11.99"], "link": "https://example.invalid/price"}],
+        )
+        priced_text = "\n".join(
+            element.get("content", "") for element in priced["card"]["elements"] if element["tag"] == "markdown"
+        )
+        self.assertNotIn("订阅价格", priced_text)
+        self.assertNotIn("example.invalid/price", priced_text)
 
 
 if __name__ == "__main__":

@@ -4849,7 +4849,6 @@ def section_markdown_blocks(
             rendered = render_news_items(sections.get(section, []))
             if rendered:
                 lines.extend(rendered.split("\n"))
-            lines.extend(price_alert_to_markdown_line(item) for item in price_alerts)
         else:
             rendered = render_news_items(sections.get(section, []))
             if rendered:
