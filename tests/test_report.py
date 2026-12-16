@@ -455,6 +455,23 @@ class PipelineTests(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(self.sent, [])
 
+    def test_archive_file_skips_later_send_without_skipping_a_missing_day(self):
+        missing_code, missing_status = self.run_report('--send', '--skip-if-already-sent')
+        self.assertEqual(missing_code, 0)
+        self.assertEqual(missing_status['delivery'], 'sent')
+        self.assertEqual(len(self.sent), 1)
+        self.sent.clear()
+        path = self.data / 'archive' / '2026' / '10' / '2026-10-28.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('海外舆情日报 · 2026-10-28\n', encoding='utf-8')
+        (self.data / 'state.json').write_text('{}')
+        with patch.object(report, 'fetch_section_items') as fetch:
+            code, status = self.run_report('--send', '--skip-if-already-sent')
+        self.assertEqual(code, 0)
+        self.assertEqual(status['delivery'], 'already_sent')
+        fetch.assert_not_called()
+        self.assertEqual(self.sent, [])
+
     def test_unexpected_error_leaves_stage_and_does_not_send(self):
         with patch.object(report, 'fetch_section_items', side_effect=RuntimeError('private-details')):
             code, status = self.run_report('--send')

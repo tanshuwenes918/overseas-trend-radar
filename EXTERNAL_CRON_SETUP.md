@@ -73,7 +73,7 @@ Content-Type: application/json
 说明：
 
 - `ref` 固定填 `main`
-- `skip_if_already_sent` 设为 `true`，当状态缓存中已记录该报告日期成功发送时会跳过。缓存缺失或发送结果未确认时仍需人工核对，详见 [补跑与防重复限制](docs/OPERATIONS.md#补跑与防重复限制)
+- `skip_if_already_sent` 设为 `true`。状态缓存里有这一天，或仓库里已有该日归档，都会跳过。两者都没有才发送。缓存缺失时仍以归档为准，详见 [补跑与防重复限制](docs/OPERATIONS.md#补跑与防重复限制)
 
 ## 如果你想指定某一天补发
 

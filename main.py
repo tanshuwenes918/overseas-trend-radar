@@ -1766,12 +1766,33 @@ def current_datetime(tz: timezone | ZoneInfo) -> datetime:
     return datetime.now(tz)
 
 
+def report_archive_path(report_date_str: str) -> Path | None:
+    try:
+        report_date = date.fromisoformat(report_date_str)
+    except ValueError:
+        return None
+    return ARCHIVE_DIR / f"{report_date.year:04d}" / f"{report_date.month:02d}" / f"{report_date.isoformat()}.md"
+
+
+def archived_report_exists(report_date_str: str) -> bool:
+    """A committed archive is the durable record of a send, including one made outside Actions."""
+    path = report_archive_path(report_date_str)
+    if path is None or not path.is_file():
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def delivery_already_sent(state: dict[str, Any], report_date_str: str) -> bool:
     delivery = state.get("delivery") or {}
     if delivery.get("last_sent_date") == report_date_str:
         return True
     sent_dates = delivery.get("sent_dates") or []
-    return isinstance(sent_dates, list) and report_date_str in sent_dates
+    if isinstance(sent_dates, list) and report_date_str in sent_dates:
+        return True
+    return archived_report_exists(report_date_str)
 
 
 def record_delivery(state: dict[str, Any], report_date_str: str, sent_at: str) -> None:
@@ -4535,6 +4556,7 @@ def section_item_lines(item: NewsItem, mode: str) -> list[str]:
 
 
 def render_news_items(items: list[NewsItem]) -> str:
+    """Three lines per item, one newline between items. Blank lines become large gaps in Feishu."""
     blocks = []
     for item in items:
         lines = section_item_lines(item, "standard")
@@ -4542,7 +4564,7 @@ def render_news_items(items: list[NewsItem]) -> str:
             continue
         lines[0] = f"**{lines[0]}**"
         blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+    return "\n".join(blocks)
 
 
 def holiday_group_title(bucket: str) -> str:
@@ -4839,22 +4861,30 @@ def section_markdown_blocks(
     return blocks
 
 
+def tight_markdown(text: str) -> str:
+    return "\n".join(line.strip() for line in text.split("\n") if line.strip())
+
+
+def markdown_block(content: str) -> dict[str, Any]:
+    return {"tag": "markdown", "content": tight_markdown(content)}
+
+
 def lark_div(content: str) -> dict[str, Any]:
     return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
 
 
 def classic_card_payload(title: str, blocks: list[tuple[str, str]], footer: str) -> dict[str, Any]:
-    """Custom-bot interactive card. Schema 2.0 is rejected by the webhook as 11246."""
+    """Classic interactive card. One markdown element per section, no schema 2.0 field."""
     elements: list[dict[str, Any]] = []
     for heading, body in blocks:
-        body = body.strip()
+        body = tight_markdown(body)
         if not heading.strip() or not body:
             continue
         if elements:
             elements.append({"tag": "hr"})
-        elements.append(lark_div(f"**{heading}**\n{body}"))
+        elements.append(markdown_block(f"**{heading}**\n{body}"))
     if not elements:
-        elements.append(lark_div("今日无合格新闻。"))
+        elements.append(markdown_block("今日无合格新闻。"))
     return {
         "msg_type": "interactive",
         "card": {
@@ -4885,34 +4915,42 @@ def build_card_payload(
     return trim_card_payload(payload)
 
 
+def element_text(element: dict[str, Any]) -> str:
+    tag = element.get("tag")
+    if tag == "markdown":
+        return str(element.get("content") or "").strip()
+    if tag == "div":
+        return str(((element.get("text") or {}).get("content") or "")).strip()
+    if tag == "note":
+        return " ".join(
+            str(part.get("content") or "").strip()
+            for part in element.get("elements") or []
+            if isinstance(part, dict)
+        ).strip()
+    return ""
+
+
 def simplified_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Header plus lark_md divs and hr only, used after a card is rejected."""
+    """Same report as div/lark_md, used only if the markdown card is rejected."""
     card = payload.get("card") if isinstance(payload, dict) else None
     if not isinstance(card, dict):
         return plain_text_payload(payload)
     title = ((card.get("header") or {}).get("title") or {}).get("content") or "海外舆情日报"
     elements: list[dict[str, Any]] = []
     for element in card.get("elements") or []:
+        if not isinstance(element, dict):
+            continue
         tag = element.get("tag")
         if tag == "hr":
             if elements and elements[-1].get("tag") != "hr":
                 elements.append({"tag": "hr"})
-        elif tag == "div":
-            content = str(((element.get("text") or {}).get("content") or "")).strip()
-            if content:
-                if elements and elements[-1].get("tag") != "hr" and elements[-1].get("tag") == "div":
-                    elements.append({"tag": "hr"})
-                elements.append(lark_div(content))
-        elif tag == "note":
-            content = " ".join(
-                str(part.get("content") or "").strip()
-                for part in element.get("elements") or []
-                if isinstance(part, dict)
-            ).strip()
-            if content:
-                if elements and elements[-1].get("tag") != "hr":
-                    elements.append({"tag": "hr"})
-                elements.append(lark_div(content))
+            continue
+        content = tight_markdown(element_text(element))
+        if not content:
+            continue
+        if elements and elements[-1].get("tag") != "hr":
+            elements.append({"tag": "hr"})
+        elements.append(lark_div(content))
     if elements and elements[-1].get("tag") == "hr":
         elements.pop()
     if not elements:
@@ -4928,10 +4966,13 @@ def simplified_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def plain_text_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """The report itself, never a generation-failure banner."""
     if isinstance(payload, dict) and payload.get("msg_type") == "interactive":
         text = render_plain_card(payload)
     else:
-        text = "海外舆情日报发送失败，请查看 Actions 日志。"
+        text = ""
+    if not text.strip():
+        text = "海外舆情日报"
     return {"msg_type": "text", "content": {"text": text[:8000]}}
 
 
@@ -4962,10 +5003,15 @@ def card_structure_errors(payload: dict[str, Any]) -> list[str]:
                 errors.append("组件不是对象")
                 continue
             tag = element.get("tag")
-            if tag not in {"div", "hr", "note"}:
+            if tag not in {"markdown", "div", "hr", "note"}:
                 errors.append(f"不支持的组件 {tag}")
                 continue
-            if tag == "div":
+            if tag == "markdown":
+                if not str(element.get("content") or "").strip():
+                    errors.append("markdown 内容为空")
+                if "\n\n" in str(element.get("content") or ""):
+                    errors.append("栏目内有空行")
+            elif tag == "div":
                 text = element.get("text") if isinstance(element.get("text"), dict) else {}
                 if text.get("tag") != "lark_md" or not str(text.get("content") or "").strip():
                     errors.append("div 缺少 lark_md 内容")
@@ -4985,15 +5031,19 @@ def trim_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     elements = payload["card"]["elements"]
     while size() > FEISHU_CARD_BYTE_LIMIT:
-        divs = [el for el in elements if el.get("tag") == "div"]
-        if not divs:
+        blocks = [el for el in elements if el.get("tag") in {"markdown", "div"}]
+        if not blocks:
             break
-        content = divs[-1]["text"]["content"]
+        content = element_text(blocks[-1])
         lines = content.split("\n")
         if len(lines) <= 2:
-            elements.remove(divs[-1])
+            elements.remove(blocks[-1])
             continue
-        divs[-1]["text"]["content"] = "\n".join(lines[:-1])
+        trimmed = "\n".join(lines[:-1])
+        if blocks[-1].get("tag") == "markdown":
+            blocks[-1]["content"] = trimmed
+        else:
+            blocks[-1]["text"]["content"] = trimmed
     return payload
 
 
@@ -5006,8 +5056,8 @@ def render_plain_card(payload: dict[str, Any]) -> str:
         tag = element.get("tag")
         if tag == "hr":
             lines.extend(["", "---", ""])
-        elif tag == "div":
-            lines.append(str((element.get("text") or {}).get("content") or ""))
+        elif tag in {"div", "markdown"}:
+            lines.append(element_text(element))
         elif tag == "note":
             note = " ".join(
                 part.get("content", "")
@@ -5262,7 +5312,8 @@ def run_report(args: argparse.Namespace, health: ReportHealth, diagnostics: list
     if args.send and args.skip_if_already_sent and delivery_already_sent(state, report_date_str):
         health.stage = "skipped"
         health.delivery = "already_sent"
-        print(f"{report_date_str} 已成功推送过，跳过本次重复发送。")
+        where = "归档" if archived_report_exists(report_date_str) else "发送记录"
+        print(f"{report_date_str} 已有{where}，跳过本次重复发送。")
         return finish_run(health, diagnostics, 0)
 
     audit: dict[str, Any] = {
